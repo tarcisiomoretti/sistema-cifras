@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Cifras</title>
   <meta name="description" content="Biblioteca de cifras offline para igreja: PDFs, DOCX, repertórios e modo palco.">
   <meta name="theme-color" content="#f6f4ef" media="(prefers-color-scheme: light)">
@@ -21,8 +21,12 @@
     <div class="header-top">
       <h1>Cifras <span class="count" id="count"></span></h1>
       <button id="installBtn" class="primary" hidden>Instalar</button>
-      <button id="folderBtn" class="icon-btn" title="Pasta das cifras" aria-label="Pasta das cifras">📁</button>
-      <button id="themeBtn" class="icon-btn" title="Alternar tema" aria-label="Alternar tema claro/escuro">◐</button>
+      <button id="folderBtn" class="icon-btn" title="Pasta das cifras" aria-label="Pasta das cifras">
+        <svg class="icon" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+      </button>
+      <button id="themeBtn" class="icon-btn" title="Alternar tema" aria-label="Alternar tema claro/escuro">
+        <svg class="icon" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 0 1 0-16z"></path></svg>
+      </button>
     </div>
     <div class="tabs" role="tablist" aria-label="Seções">
       <button id="tabLibrary" class="tab on" role="tab" aria-selected="true">Biblioteca</button>
@@ -37,18 +41,61 @@
 
   <section class="viewer" id="viewer" aria-label="Visualizador de cifra" aria-hidden="true">
     <div class="viewer-bar">
-      <button id="closeViewer" title="Fechar" aria-label="Fechar visualizador">✕</button>
+      <button id="closeViewer" class="icon-btn" title="Fechar" aria-label="Fechar visualizador">
+        <svg class="icon" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
       <span class="title" id="viewerTitle"></span>
-      <button id="prevSong" title="Música anterior (seta esquerda)" aria-label="Música anterior">◀</button>
-      <button id="nextSong" title="Próxima música (seta direita)" aria-label="Próxima música">▶</button>
-      <button id="zoomOut" title="Diminuir zoom" aria-label="Diminuir zoom">−</button>
-      <button id="zoomIn" title="Aumentar zoom" aria-label="Aumentar zoom">+</button>
-      <button id="invertBtn" title="Inverter cores" aria-label="Inverter cores">◐</button>
-      <button id="annotateBtn" title="Anotar no PDF com a caneta ou o dedo" aria-label="Anotar no PDF" hidden>✏<span class="label"> Anotar</span></button>
-      <button id="restorePdfBtn" title="Restaurar o PDF original e remover anotações salvas" aria-label="Restaurar PDF original" hidden>↺<span class="label"> Remover anotações</span></button>
-      <button id="locateBtn" title="Mostrar o caminho do arquivo na pasta" aria-label="Localizar arquivo">📂<span class="label"> Localizar</span></button>
-      <button id="downloadBtn" title="Baixar uma cópia do arquivo"><span class="label">⤓ Baixar</span></button>
-      <button id="shareBtn" title="Abrir no Samsung Notes ou em outro app"><span class="label">↗ Abrir em outro app</span></button>
+      <button id="prevSong" class="icon-btn" title="Música anterior (seta esquerda)" aria-label="Música anterior">
+        <svg class="icon" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+      </button>
+      <button id="nextSong" class="icon-btn" title="Próxima música (seta direita)" aria-label="Próxima música">
+        <svg class="icon" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+      </button>
+      <button id="zoomOut" class="icon-btn" title="Diminuir zoom" aria-label="Diminuir zoom">
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+      </button>
+      <button id="zoomIn" class="icon-btn" title="Aumentar zoom" aria-label="Aumentar zoom">
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+      </button>
+      <button id="invertBtn" class="icon-btn" title="Inverter cores" aria-label="Inverter cores">
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 0 1 0-16z"></path></svg>
+      </button>
+      <button id="annotateBtn" class="icon-btn" title="Anotar no PDF com a caneta ou o dedo" aria-label="Anotar no PDF" hidden>
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
+        <span class="label"> Anotar</span>
+      </button>
+
+      <div class="viewer-menu-wrap">
+        <button id="viewerMoreBtn" class="icon-btn" title="Mais opções" aria-label="Mais opções" aria-haspopup="true" aria-expanded="false">
+          <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="12" cy="12" r="2"></circle><circle cx="12" cy="5" r="2"></circle><circle cx="12" cy="19" r="2"></circle></svg>
+        </button>
+        <div class="dropdown-menu" id="viewerMenu" hidden>
+          <button id="restorePdfBtn" class="dropdown-item" title="Restaurar o PDF original e remover anotações salvas" hidden>
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><polyline points="3 3 3 8 8 8"></polyline></svg>
+            <span>Remover anotações</span>
+          </button>
+          <button id="pageJumpBtn" class="dropdown-item" title="Ir para uma página do PDF" hidden>
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="14" y2="17"></line></svg>
+            <span>Ir para página…</span>
+          </button>
+          <button id="fullscreenBtn" class="dropdown-item" title="Ocultar as barras do navegador">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg>
+            <span>Tela cheia</span>
+          </button>
+          <button id="locateBtn" class="dropdown-item" title="Mostrar o caminho do arquivo na pasta">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="2"></circle></svg>
+            <span>Localizar arquivo</span>
+          </button>
+          <button id="downloadBtn" class="dropdown-item" title="Baixar uma cópia do arquivo">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+            <span>Baixar cópia</span>
+          </button>
+          <button id="shareBtn" class="dropdown-item" title="Abrir no Samsung Notes ou em outro app">
+            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+            <span>Abrir em outro app</span>
+          </button>
+        </div>
+      </div>
     </div>
     <div class="annotation-bar" id="annotationBar" hidden>
       <div class="annot-colors" role="group" aria-label="Cor da caneta">
@@ -60,10 +107,22 @@
       <label class="annot-size">Espessura
         <input type="range" id="annotSize" min="1" max="10" step="1" value="3">
       </label>
-      <button data-annot-act="undo" title="Desfazer último traço">↶ Desfazer</button>
-      <button data-annot-act="eraser" id="annotEraserBtn" title="Borracha (também funciona com o botão do S Pen)">⌫ Borracha</button>
-      <button data-annot-act="clear" title="Limpar todas as anotações desta sessão">Limpar</button>
-      <button data-annot-act="pan" id="annotPanBtn" title="Rolar a cifra sem desenhar">✋ Rolar</button>
+      <button data-annot-act="undo" title="Desfazer último traço">
+        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"></path><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path></svg>
+        <span class="label">Desfazer</span>
+      </button>
+      <button data-annot-act="eraser" id="annotEraserBtn" title="Borracha (também funciona com o botão do S Pen)">
+        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"></path><path d="M22 21H7"></path><path d="m5 11 9 9"></path></svg>
+        <span class="label">Borracha</span>
+      </button>
+      <button data-annot-act="clear" title="Limpar todas as anotações desta sessão">
+        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+        <span class="label">Limpar</span>
+      </button>
+      <button data-annot-act="pan" id="annotPanBtn" title="Rolar a cifra sem desenhar">
+        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"></path><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"></path><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"></path><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path></svg>
+        <span class="label">Rolar</span>
+      </button>
       <button data-annot-act="cancel" title="Sair sem salvar">Cancelar</button>
       <button class="primary" data-annot-act="save" title="Gravar as anotações no PDF original">Salvar no PDF</button>
     </div>
@@ -82,6 +141,7 @@
 
   <input type="file" id="fileInput" multiple accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp" hidden>
   <input type="file" id="folderInput" webkitdirectory directory multiple accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp" hidden>
+  <input type="file" id="backupInput" accept=".json,application/json" hidden>
 
   <script src="./vendor/pdf.min.js"></script>
   <script src="./vendor/mammoth.browser.min.js"></script>

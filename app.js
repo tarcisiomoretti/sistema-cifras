@@ -15,10 +15,15 @@ const DB_NAME = 'cifras';
 const DB_VERSION = 4;
 const THEME_KEY = 'cifras-theme';
 const OPEN_LIST_KEY = 'cifras-open-list';
+const SESSION_KEY = 'cifras-session';
+const SESSION_TTL = 12 * 60 * 60 * 1000; // restaura a sessão por até 12 h
 const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB por arquivo
 const MAX_CANVAS_PIXELS = 6_000_000;
+const MAX_IMAGE_PIXELS = 24_000_000; // limita a conversão de imagens para PNG
 const MAX_ZIP_BYTES = 100 * 1024 * 1024; // aviso antes de montar zip muito grande
 const FOLDER_INDEX_KEY = 'cifras-folder-index';
+const PRELOAD_RADIUS = 2; // músicas pré-carregadas para cada lado
+const PDF_OPTIONS = { isEvalSupported: false };
 
 /* ---------- estado ---------- */
 let db = null;
@@ -36,6 +41,7 @@ let lists = [];
 let view = 'lib';
 let q = '';
 let tag = '';
+let sortMode = 'name';
 let openList = null;
 let editingList = null;
 let dragState = null;
@@ -71,6 +77,14 @@ let currentBlob = null;
 let currentBlobSongId = null;
 let currentObjectUrl = null; // imagem aberta no visualizador
 let pendingExport = null; // { kind, filename, blob } pronto para compartilhar/baixar
+let wakeLock = null;
+let sessionReady = false;
+let sessionTimer = 0;
+let lastBackAt = 0;
+let exitArmed = false;
+let navSkipGuard = 0;
+let modalReturnFocus = null;
+let toastActionHandler = null;
 
 /* ---------- anotação no PDF ---------- */
 let annotating = false;
@@ -125,6 +139,7 @@ function buildHay(song) {
   song._hay = norm([
     song.name,
     song.artist,
+    song.file,
     song.key,
     (song.tags || []).join(' '),
     song.text || ''
@@ -208,13 +223,51 @@ function formatBytes(bytes) {
   return size.toFixed(index === 0 || size >= 10 ? 0 : 1) + ' ' + units[index];
 }
 
+function hideToast() {
+  const el = $('#toast');
+  if (!el) return;
+  el.hidden = true;
+  el.textContent = '';
+  toastActionHandler = null;
+}
+
 function toast(message, type = '') {
   const el = $('#toast');
+  toastActionHandler = null;
   el.textContent = message;
   el.className = 'toast' + (type ? ' ' + type : '');
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, type === 'error' ? 5500 : 2800);
+}
+
+/* Aviso com botão de ação (ex.: desfazer uma exclusão). */
+function toastWithAction(message, label, handler, duration = 8000) {
+  const el = $('#toast');
+  el.textContent = '';
+  el.className = 'toast';
+  const text = document.createElement('span');
+  text.textContent = message;
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'toast-action';
+  action.textContent = label;
+  toastActionHandler = handler;
+  action.addEventListener('click', async () => {
+    const run = toastActionHandler;
+    hideToast();
+    if (run) {
+      try { await run(); } catch (err) {
+        console.error(err);
+        toast('Não foi possível desfazer.', 'error');
+      }
+    }
+  });
+  el.appendChild(text);
+  el.appendChild(action);
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, duration);
 }
 
 function setProgress(fraction, message = '') {
@@ -230,6 +283,262 @@ function setProgress(fraction, message = '') {
   wrap.hidden = false;
   bar.style.width = Math.max(0, Math.min(1, fraction)) * 100 + '%';
   if (label) label.textContent = message;
+}
+
+/* ============================================================
+   Navegação (botão voltar do Android / histórico)
+   ============================================================ */
+function historyState() {
+  try { return history.state || {}; } catch (err) { return {}; }
+}
+
+function pushNav(layer, extra) {
+  const depth = (Number(historyState().depth) || 0) + 1;
+  try {
+    history.pushState(Object.assign({ cifras: layer, depth, view, openList: openList || null, t: Date.now() }, extra || {}), '');
+  } catch (err) { /* ignore */ }
+}
+
+function backNav(layer) {
+  if (historyState().cifras !== layer) return;
+  navSkipGuard++;
+  try { history.back(); } catch (err) { navSkipGuard--; }
+}
+
+function initHistory() {
+  try {
+    history.replaceState({ cifras: 'root', view, depth: 0 }, '');
+    history.pushState({ cifras: 'root', view, depth: 0 }, '');
+  } catch (err) { /* ignore */ }
+}
+
+function viewFromState(state) {
+  if (!state) return view;
+  return state.view === 'lists' || state.view === 'lib' ? state.view : view;
+}
+
+/* Troca de aba sincronizada com o histórico: voltar de Repertórios leva à
+   Biblioteca em vez de fechar o app. */
+function setView(next, options = {}) {
+  if (next !== 'lib' && next !== 'lists') return;
+  const changed = view !== next;
+  view = next;
+  if (changed) render();
+  if (options.fromHistory) return;
+  if (next === 'lists') {
+    if (changed) pushNav('tab', { view: 'lists' });
+  } else {
+    const depth = Number(historyState().depth) || 0;
+    if (depth > 0) {
+      navSkipGuard++;
+      try { history.go(-depth); } catch (err) { navSkipGuard--; }
+    }
+  }
+  saveSession();
+}
+
+function handlePopState() {
+  const state = historyState();
+  const target = state.cifras || 'root';
+
+  // A própria interface fechou a camada e chamou history.back(): não trata
+  // esse retorno como tentativa de sair do app.
+  if (navSkipGuard > 0) {
+    navSkipGuard--;
+    applyHistoryState(state);
+    return;
+  }
+
+  const hadLayers = viewerOpen || view !== 'lib' || Boolean(openList) ||
+    $('#modal').classList.contains('show') ||
+    (($('#viewerMenu') && !$('#viewerMenu').hidden)) || annotating;
+
+  if (viewerOpen && target !== 'viewer') {
+    if (annotating) {
+      // O voltar sai primeiro do modo de anotação, sem fechar a cifra.
+      if (annotationHistory.length && !confirm('Descartar as anotações que ainda não foram salvas?')) {
+        pushNav('viewer');
+        applyHistoryState(state);
+        return;
+      }
+      stopAnnotating();
+      pushNav('viewer');
+      applyHistoryState(state);
+      return;
+    }
+    closeViewer({ fromHistory: true });
+  }
+
+  if ($('#viewerMenu') && !$('#viewerMenu').hidden && target !== 'menu') {
+    closeViewerMenu({ fromHistory: true });
+  }
+  if ($('#modal').classList.contains('show') && target !== 'modal') {
+    closeModal({ fromHistory: true });
+  }
+
+  applyHistoryState(state);
+
+  if (!hadLayers && target === 'root') {
+    const now = Date.now();
+    if (exitArmed && now - lastBackAt < 2500) {
+      exitArmed = false;
+      // Já estamos na entrada do app: este voltar sai de fato.
+      try { history.back(); } catch (err) { /* ignore */ }
+      return;
+    }
+    lastBackAt = now;
+    exitArmed = true;
+    pushNav('root', { view });
+    toast('Toque em voltar novamente para sair.');
+  } else {
+    exitArmed = false;
+  }
+}
+
+function applyHistoryState(state) {
+  const wantedView = viewFromState(state);
+  if (wantedView !== view) {
+    view = wantedView;
+    render();
+  }
+  if (state.openList && listById(state.openList)) {
+    if (openList !== state.openList) {
+      openList = state.openList;
+      rememberOpenList();
+      render();
+    }
+  } else if (openList) {
+    openList = null;
+    editingList = null;
+    rememberOpenList();
+    render();
+  }
+}
+
+/* ============================================================
+   Sessão: mantém a tela atual ao minimizar ou depois de o Android
+   encerrar o processo por falta de memória.
+   ============================================================ */
+function readSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object') return null;
+    if (data.ts && Date.now() - data.ts > SESSION_TTL) return null;
+    return data;
+  } catch (err) {
+    return null;
+  }
+}
+
+function saveSession() {
+  if (!sessionReady) return;
+  clearTimeout(sessionTimer);
+  sessionTimer = 0;
+  const body = $('#viewerBody');
+  let viewer = null;
+  if (viewerOpen && queue.length) {
+    // Guarda uma janela ao redor da música atual para não exceder o
+    // localStorage em repertórios muito grandes.
+    const start = queue.length > 400
+      ? Math.max(0, Math.min(qi - 200, queue.length - 400))
+      : 0;
+    viewer = {
+      queue: queue.slice(start, start + 400),
+      source: queueSource,
+      qi: qi - start,
+      scrollTop: body ? body.scrollTop : 0,
+      scrollLeft: body ? body.scrollLeft : 0
+    };
+  }
+  const session = {
+    ts: Date.now(),
+    view,
+    q,
+    tag,
+    sortMode,
+    openList,
+    editingList,
+    zoom,
+    invert,
+    viewer
+  };
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch (err) { /* ignore */ }
+}
+
+function saveSessionSoon() {
+  if (!sessionReady || sessionTimer) return;
+  sessionTimer = setTimeout(() => { sessionTimer = 0; saveSession(); }, 500);
+}
+
+function applySessionUi(session) {
+  if (!session) return;
+  if (session.view === 'lists' || session.view === 'lib') view = session.view;
+  if (typeof session.q === 'string') q = session.q;
+  if (typeof session.tag === 'string') tag = session.tag;
+  if (['name', 'recent', 'artist', 'type'].includes(session.sortMode)) sortMode = session.sortMode;
+  if (Number.isFinite(session.zoom)) zoom = Math.max(0.5, Math.min(3, session.zoom));
+  invert = Boolean(session.invert);
+  if (session.openList && listById(session.openList)) openList = session.openList;
+  if (session.editingList && session.editingList === openList) editingList = session.editingList;
+}
+
+async function restoreViewerSession(session) {
+  if (!session || !session.viewer || !Array.isArray(session.viewer.queue)) return false;
+  const ordered = session.viewer.queue.filter((id) => songById(id));
+  if (!ordered.length) return false;
+  queue = ordered;
+  qi = Math.max(0, Math.min(ordered.length - 1, Number(session.viewer.qi) || 0));
+  queueSource = session.viewer.source === 'list' ? 'list' : 'library';
+  await openViewer({
+    scrollTop: Number(session.viewer.scrollTop) || 0,
+    scrollLeft: Number(session.viewer.scrollLeft) || 0
+  });
+  return true;
+}
+
+/* ============================================================
+   Tela acesa durante o modo palco
+   ============================================================ */
+async function updateWakeLock() {
+  if (!('wakeLock' in navigator)) return;
+  const shouldHold = viewerOpen && document.visibilityState === 'visible';
+  if (!shouldHold) {
+    if (wakeLock) {
+      try { await wakeLock.release(); } catch (err) { /* ignore */ }
+      wakeLock = null;
+    }
+    return;
+  }
+  if (wakeLock && !wakeLock.released) return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch (err) {
+    wakeLock = null;
+  }
+}
+
+/* ============================================================
+   Memória: mantém apenas as músicas vizinhas pré-carregadas
+   ============================================================ */
+function prunePreload() {
+  if (!viewerOpen) return;
+  const keep = new Set();
+  for (let offset = -PRELOAD_RADIUS; offset <= PRELOAD_RADIUS; offset++) {
+    const id = queue[qi + offset];
+    if (id) keep.add(id);
+  }
+  for (const [id, doc] of Array.from(preloadedPdfDocs.entries())) {
+    if (!keep.has(id) && doc !== currentDoc) {
+      preloadedPdfDocs.delete(id);
+      destroyPdfDoc(doc);
+    }
+  }
+  for (const id of Array.from(preloadedFiles.keys())) {
+    if (!keep.has(id) && id !== currentBlobSongId) preloadedFiles.delete(id);
+  }
 }
 
 async function requestPersistence() {
@@ -985,6 +1294,37 @@ async function scanLibraryFolder(options = {}) {
   let cachedIndex = null;
   const indexEntries = [];
 
+  // Índices para não varrer a biblioteca inteira a cada arquivo da pasta.
+  const byPath = new Map();
+  const byInternal = new Map();
+  const byName = new Map();
+  const registerSong = (song) => {
+    if (!song) return;
+    const pathKey = song.folderPath ? comparablePath(song.folderPath) : '';
+    if (pathKey) byPath.set(pathKey, song);
+    const nameKey = comparableName(song.file || song.name);
+    if (nameKey) {
+      if (!byName.has(nameKey)) byName.set(nameKey, []);
+      const list = byName.get(nameKey);
+      if (!list.includes(song)) list.push(song);
+    }
+    if (!song.folderPath && song.source !== 'folder') {
+      const key = nameKey + '|' + (Number(song.size) || 0);
+      if (!byInternal.has(key)) byInternal.set(key, []);
+      const list = byInternal.get(key);
+      if (!list.includes(song)) list.push(song);
+    }
+  };
+  songs.forEach(registerSong);
+  const findInternalSong = (name, size) => {
+    const nameKey = comparableName(name);
+    const exact = (byInternal.get(nameKey + '|' + (Number(size) || 0)) || [])
+      .find((song) => !song.folderPath && song.source !== 'folder');
+    if (exact) return exact;
+    return (byInternal.get(nameKey + '|0') || [])
+      .find((song) => !song.folderPath && song.source !== 'folder') || null;
+  };
+
   try {
     if (options.silent && dirHandle) {
       try {
@@ -1029,23 +1369,19 @@ async function scanLibraryFolder(options = {}) {
       const type = fileType(file.name);
       if (!type) continue;
 
-      let song = songs.find((candidate) => candidate.folderPath &&
-        comparablePath(candidate.folderPath) === relativeKey);
+      let song = byPath.get(relativeKey) || null;
       const isNew = !song;
       if (!song) {
         // Aproveita uma importação antiga do mesmo arquivo, sem duplicar.
-        song = songs.find((candidate) => !candidate.folderPath && candidate.source !== 'folder' &&
-          comparableName(candidate.file) === comparableName(file.name) &&
-          (!candidate.size || !file.size || Number(candidate.size) === file.size));
+        song = findInternalSong(file.name, file.size);
       }
       if (!song) {
         // Depois de reinstalar o app ou mover a pasta, o caminho do backup pode
         // não bater com o caminho atual. Se o nome e o tamanho forem únicos,
         // reaproveita a mesma cifra (mantendo ID, repertórios, etiquetas etc.).
-        const candidates = songs.filter((candidate) => {
+        const candidates = (byName.get(comparableName(file.name)) || []).filter((candidate) => {
           if (!candidate.folderPath) return false;
           if (scannedPaths.has(comparablePath(candidate.folderPath))) return false;
-          if (comparableName(candidate.file) !== comparableName(file.name)) return false;
           if (candidate.size && file.size && Number(candidate.size) !== file.size) return false;
           return true;
         });
@@ -1088,6 +1424,10 @@ async function scanLibraryFolder(options = {}) {
       song.source = 'folder';
       song.storage = 'folder';
       song.missing = false;
+      registerSong(song);
+      if (previousFolderPath && comparablePath(previousFolderPath) !== relativeKey) {
+        byPath.delete(comparablePath(previousFolderPath));
+      }
 
       if (sizeChanged) {
         // O arquivo foi trocado/alterado fora do app: a cópia limpa antiga
@@ -1132,15 +1472,15 @@ async function scanLibraryFolder(options = {}) {
       for (const entry of cachedIndex.entries) {
         if (!entry || !entry.path) continue;
         if (hidden.has(comparablePath(entry.path))) continue;
-        let song = songs.find(c => c.folderPath && comparablePath(c.folderPath) === comparablePath(entry.path));
-        if (!song) {
-          song = songs.find(c => !c.folderPath && c.source !== 'folder' && entry.name && comparableName(c.file) === comparableName(entry.name) && ((!c.size && !entry.size) || (!c.size || !entry.size || Number(c.size) === Number(entry.size))));
+        const entryPathKey = comparablePath(entry.path);
+        let song = byPath.get(entryPathKey) || null;
+        if (!song && entry.name) {
+          song = findInternalSong(entry.name, entry.size);
         }
-        if (!song) {
-          const candidates = songs.filter(c => {
+        if (!song && entry.name) {
+          const candidates = (byName.get(comparableName(entry.name)) || []).filter(c => {
             if (!c.folderPath) return false;
             if (scannedPaths.has(comparablePath(c.folderPath))) return false;
-            if (entry.name && comparableName(c.file) !== comparableName(entry.name)) return false;
             if (c.size && entry.size && Number(c.size) !== Number(entry.size)) return false;
             return true;
           });
@@ -1156,6 +1496,8 @@ async function scanLibraryFolder(options = {}) {
         song.source = 'folder';
         song.storage = 'folder';
         song.missing = false;
+        registerSong(song);
+        if (prev && comparablePath(prev) !== entryPathKey) byPath.delete(comparablePath(prev));
         if (sizeChanged && prev) { song.annotationsFlattened = false; await clearOriginalBackup(song, prev); }
         else if (prev && prev !== entry.path) { await moveOriginalBackup(prev, entry.path); }
         if (changed) { updated++; buildHay(song); await saveMeta(song); }
@@ -1390,56 +1732,8 @@ async function exportDbToFolder(options = {}) {
 
   try {
     if (!silent) setProgress(0.05, 'Montando backup do banco...');
-    const [songMetas, listRecords, textRecords, fileRecords, originalRecords] = await Promise.all([
-      getAll('songs'),
-      getAll('lists'),
-      getAll('texts'),
-      getAll('files'),
-      getAll('originals')
-    ]);
-
-    const files = [];
-    for (let i = 0; i < fileRecords.length; i++) {
-      const rec = fileRecords[i];
-      if (!rec || !rec.blob) continue;
-      if (!silent) {
-        setProgress(0.05 + (i / Math.max(1, fileRecords.length)) * 0.4, 'Salvando arquivos importados...');
-      }
-      try {
-        const base64 = await blobToBase64(rec.blob);
-        files.push({ id: rec.id, type: rec.blob.type || 'application/octet-stream', data: base64 });
-      } catch (err) {
-        console.warn('Não foi possível incluir arquivo no backup', rec.id, err);
-      }
-    }
-
-    const originals = [];
-    for (let i = 0; i < originalRecords.length; i++) {
-      const rec = originalRecords[i];
-      if (!rec || !rec.blob) continue;
-      try {
-        const base64 = await blobToBase64(rec.blob);
-        originals.push({ id: rec.id, type: rec.blob.type || 'application/pdf', data: base64 });
-      } catch (err) {
-        console.warn('Não foi possível incluir o original no backup', rec.id, err);
-      }
-    }
-
+    const blob = await buildBackupBlob({ silent });
     if (!silent) setProgress(0.6, 'Gravando na pasta...');
-    const backup = {
-      app: 'sistema-cifras',
-      version: DB_VERSION,
-      exportedAt: Date.now(),
-      songs: songMetas,
-      lists: listRecords,
-      texts: textRecords,
-      hidden: hiddenPaths(),
-      files,
-      originals
-    };
-
-    const json = JSON.stringify(backup);
-    const blob = new Blob([json], { type: 'application/json' });
     await writeFileToFolder(BACKUP_FILENAME, blob);
     if (!silent) {
       setProgress(null);
@@ -1456,26 +1750,95 @@ async function exportDbToFolder(options = {}) {
   }
 }
 
+async function buildBackupBlob(options = {}) {
+  const silent = Boolean(options.silent);
+  const [songMetas, listRecords, textRecords, fileRecords, originalRecords] = await Promise.all([
+    getAll('songs'),
+    getAll('lists'),
+    getAll('texts'),
+    getAll('files'),
+    getAll('originals')
+  ]);
+
+  const files = [];
+  for (let i = 0; i < fileRecords.length; i++) {
+    const rec = fileRecords[i];
+    if (!rec || !rec.blob) continue;
+    if (!silent) {
+      setProgress(0.05 + (i / Math.max(1, fileRecords.length)) * 0.4, 'Salvando arquivos importados...');
+    }
+    try {
+      const base64 = await blobToBase64(rec.blob);
+      files.push({ id: rec.id, type: rec.blob.type || 'application/octet-stream', data: base64 });
+    } catch (err) {
+      console.warn('Não foi possível incluir arquivo no backup', rec.id, err);
+    }
+  }
+
+  const originals = [];
+  for (let i = 0; i < originalRecords.length; i++) {
+    const rec = originalRecords[i];
+    if (!rec || !rec.blob) continue;
+    try {
+      const base64 = await blobToBase64(rec.blob);
+      originals.push({ id: rec.id, type: rec.blob.type || 'application/pdf', data: base64 });
+    } catch (err) {
+      console.warn('Não foi possível incluir o original no backup', rec.id, err);
+    }
+  }
+
+  const backup = {
+    app: 'sistema-cifras',
+    schema: 2,
+    version: DB_VERSION,
+    exportedAt: Date.now(),
+    songs: songMetas,
+    lists: listRecords,
+    texts: textRecords,
+    hidden: hiddenPaths(),
+    files,
+    originals
+  };
+  return new Blob([JSON.stringify(backup)], { type: 'application/json' });
+}
+
+async function exportBackupFile() {
+  try {
+    setProgress(0.05, 'Montando backup...');
+    const blob = await buildBackupBlob({});
+    const date = new Date().toISOString().slice(0, 10);
+    downloadBlob(blob, 'cifras-backup-' + date + '.json');
+    setProgress(null);
+    toast('Backup baixado (' + formatBytes(blob.size) + ').');
+  } catch (err) {
+    console.error('Falha ao baixar backup', err);
+    setProgress(null);
+    toast('Não foi possível montar o backup.', 'error');
+  }
+}
+
 async function importDbFromFolder(options = {}) {
   const skipConfirm = Boolean(options.skipConfirm);
   const auto = Boolean(options.auto);
-  if (!dirHandle) {
-    toast('Escolha a pasta primeiro.', 'error');
-    return false;
+  let file = options.file || null;
+  if (!file) {
+    if (!dirHandle) {
+      toast('Escolha a pasta primeiro.', 'error');
+      return false;
+    }
+    const ok = await ensureFolderPermission();
+    if (!ok) {
+      toast('Libere o acesso à pasta para restaurar o backup.', 'error');
+      return false;
+    }
+    file = await readFileFromFolder(BACKUP_FILENAME);
   }
-  const ok = await ensureFolderPermission();
-  if (!ok) {
-    toast('Libere o acesso à pasta para restaurar o backup.', 'error');
-    return false;
-  }
-
-  const file = options.file || await readFileFromFolder(BACKUP_FILENAME);
   if (!file) {
     toast('Arquivo cifras-backup.json não encontrado nesta pasta.', 'error');
     return false;
   }
 
-  if (!skipConfirm && !confirm('Restaurar o banco a partir de cifras-backup.json?\n\nIsso irá sobrescrever metadados, listas, textos e arquivos importados neste aparelho. As cifras mapeadas da pasta permanecem.')) {
+  if (!skipConfirm && !confirm('Restaurar o banco a partir de ' + (options.file ? file.name : 'cifras-backup.json') + '?\n\nIsso irá sobrescrever metadados, listas, textos e arquivos importados neste aparelho. As cifras mapeadas da pasta permanecem.')) {
     return false;
   }
 
@@ -1611,13 +1974,18 @@ function openFolderModal() {
     <p class="export-info">
       O banco (metadados, repertórios, textos e arquivos importados) é salvo em
       <strong>cifras-backup.json</strong> nesta pasta, atualizado automaticamente quando algo muda.
-      Assim você pode sincronizar a pasta com o OneDrive. Numa instalação nova, ao escolher esta
-      pasta o backup é restaurado automaticamente. As cifras só são alteradas quando
-      você importa um arquivo ou salva anotações em um PDF.
+      Também é possível baixar o backup como arquivo .json e restaurá-lo em outro aparelho.
+      Numa instalação nova, ao escolher esta pasta o backup é restaurado automaticamente. As cifras
+      só são alteradas quando você importa um arquivo ou salva anotações em um PDF.
     </p>
+    <p class="export-info" id="storageEstimate">Calculando espaço usado…</p>
     <div class="modal-actions">
       <button data-act="folder-backup" ${dirHandle ? '' : 'disabled'}>Salvar backup agora</button>
       <button data-act="folder-restore" ${dirHandle ? '' : 'disabled'}>Restaurar backup desta pasta</button>
+    </div>
+    <div class="modal-actions">
+      <button data-act="backup-download">Baixar backup (.json)</button>
+      <button data-act="backup-import">Importar backup (.json)</button>
     </div>
     <p class="export-title">Outros arquivos</p>
     <p class="export-info">Também é possível importar arquivos avulsos ou uma pasta inteira como cópia.</p>
@@ -1637,11 +2005,26 @@ function openFolderModal() {
     </div>
   `;
   showModal();
+  updateStorageEstimate();
 }
 
-/* ============================================================
-   Carregamento inicial
-   ============================================================ */
+async function updateStorageEstimate() {
+  const el = $('#storageEstimate');
+  if (!el) return;
+  if (!navigator.storage || !navigator.storage.estimate) {
+    el.textContent = 'Este navegador não informa o espaço usado.';
+    return;
+  }
+  try {
+    const estimate = await navigator.storage.estimate();
+    const usage = formatBytes(estimate.usage || 0);
+    const quota = estimate.quota ? formatBytes(estimate.quota) : '';
+    el.textContent = 'Espaço usado pelo app: ' + usage + (quota ? ' de ' + quota + ' disponíveis.' : '.');
+  } catch (err) {
+    el.textContent = '';
+  }
+}
+
 async function loadAll() {
   const [songMetas, listRecords, textRecords] = await Promise.all([
     getAll('songs'),
@@ -1684,7 +2067,7 @@ async function extractText(file, buffer, onPage) {
   const name = file.name.toLowerCase();
   try {
     if (name.endsWith('.pdf') && window.pdfjsLib) {
-      const doc = await pdfjsLib.getDocument({ data: buffer.slice(0) }).promise;
+      const doc = await pdfjsLib.getDocument({ data: buffer.slice(0), ...PDF_OPTIONS }).promise;
       const parts = [];
       const total = doc.numPages;
       for (let pageNumber = 1; pageNumber <= total; pageNumber++) {
@@ -1903,7 +2286,7 @@ async function importFiles(fileList, options = {}) {
 function filtered() {
   const terms = norm(q).split(/\s+/).filter(Boolean);
 
-  return songs.filter((song) => {
+  const visible = songs.filter((song) => {
     if (tag) {
       if (tag === '★') {
         if (!song.fav) return false;
@@ -1913,20 +2296,37 @@ function filtered() {
     }
     if (!terms.length) return true;
     return terms.every((word) => (song._hay || '').includes(word));
-  }).sort((a, b) => a.name.localeCompare(b.name, 'pt', { sensitivity: 'base' }));
+  });
+
+  const byName = (a, b) => a.name.localeCompare(b.name, 'pt', { sensitivity: 'base' });
+  if (sortMode === 'recent') {
+    visible.sort((a, b) => (Number(b.addedAt || b.added) || 0) - (Number(a.addedAt || a.added) || 0) || byName(a, b));
+  } else if (sortMode === 'artist') {
+    visible.sort((a, b) => String(a.artist || '').localeCompare(String(b.artist || ''), 'pt', { sensitivity: 'base' }) || byName(a, b));
+  } else if (sortMode === 'type') {
+    visible.sort((a, b) => String(a.type || '').localeCompare(String(b.type || '')) || byName(a, b));
+  } else {
+    visible.sort(byName);
+  }
+  return visible;
 }
 
 function songRow(song) {
+  const starIcon = song.fav
+    ? '<svg class="icon-star" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>'
+    : '<svg class="icon-star" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>';
+  const dotsIcon = '<svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="12" cy="12" r="2"></circle><circle cx="5" cy="12" r="2"></circle><circle cx="19" cy="12" r="2"></circle></svg>';
+
   return `<div class="row" data-song="${song.id}">
     <button class="star ${song.fav ? 'on' : ''}" data-act="fav" data-song="${song.id}"
-      aria-label="${song.fav ? 'Remover dos favoritos' : 'Marcar como favorita'}" title="Favorita">${song.fav ? '★' : '☆'}</button>
+      aria-label="${song.fav ? 'Remover dos favoritos' : 'Marcar como favorita'}" title="Favorita">${starIcon}</button>
     <button class="main" data-act="open" data-song="${song.id}">
       <span class="name">${esc(song.name)}${song.missing ? ' <span class="file-badge" title="Arquivo não encontrado na pasta">⚠</span>' : ''}</span>
       <span class="sub">${esc(subtitle(song))}</span>
     </button>
     ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
     <button class="icon-btn" data-act="edit" data-song="${song.id}"
-      aria-label="Editar ${esc(song.name)}" title="Editar">⋯</button>
+      aria-label="Editar ${esc(song.name)}" title="Editar">${dotsIcon}</button>
   </div>`;
 }
 
@@ -1936,6 +2336,8 @@ function render() {
   $('#tabLibrary').setAttribute('aria-selected', view === 'lib' ? 'true' : 'false');
   $('#tabLists').setAttribute('aria-selected', view === 'lists' ? 'true' : 'false');
   $('#searchWrap').hidden = view !== 'lib';
+  const search = $('#search');
+  if (search && search.value !== q) search.value = q;
   $('#count').textContent = songs.length + (songs.length === 1 ? ' cifra' : ' cifras');
 
   if (view === 'lib') {
@@ -1943,6 +2345,7 @@ function render() {
   } else {
     renderListsView();
   }
+  saveSessionSoon();
 }
 
 function renderLibrary() {
@@ -1957,8 +2360,22 @@ function renderLibrary() {
 
   $('#main').innerHTML = `
     <div class="bar">
-      <button class="primary" data-act="open-folder">📁 Pasta das cifras</button>
-      <button data-act="import">＋ Importar arquivos</button>
+      <button class="primary" data-act="open-folder">
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+        Pasta das cifras
+      </button>
+      <button data-act="import">
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+        Importar arquivos
+      </button>
+      <label class="sort-field" for="sortMode">Ordenar
+        <select id="sortMode">
+          <option value="name" ${sortMode === 'name' ? 'selected' : ''}>Nome (A–Z)</option>
+          <option value="recent" ${sortMode === 'recent' ? 'selected' : ''}>Mais recentes</option>
+          <option value="artist" ${sortMode === 'artist' ? 'selected' : ''}>Artista</option>
+          <option value="type" ${sortMode === 'type' ? 'selected' : ''}>Tipo de arquivo</option>
+        </select>
+      </label>
     </div>
     <p class="hint folder-line">
       ${folderName
@@ -1974,7 +2391,7 @@ function renderLibrary() {
       ? visible.map(songRow).join('')
       : `<div class="empty">${songs.length
         ? 'Nada encontrado com essa busca ou etiqueta.'
-        : '<strong>Sua biblioteca está vazia.</strong><br>Escolha a pasta onde já estão as cifras para listá-las automaticamente.<br><br><button class="primary" data-act="open-folder">📁 Escolher a pasta</button>'}</div>`}
+        : '<strong>Sua biblioteca está vazia.</strong><br>Escolha a pasta onde já estão as cifras para listá-las automaticamente.<br><br><button class="primary" data-act="open-folder"><svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg> Escolher a pasta</button>'}</div>`}
   `;
 }
 
@@ -1997,7 +2414,9 @@ function addResultsHtml(list) {
       </button>
       ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
       <button class="primary" data-act="add-to-list" data-list="${list.id}" data-song="${song.id}"
-        aria-label="Adicionar ${esc(song.name)}">＋</button>
+        aria-label="Adicionar ${esc(song.name)}">
+        <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+      </button>
     </div>
   `).join('');
 }
@@ -2011,13 +2430,18 @@ function listCard(list) {
     const content = `<span class="name">${esc(song.name)}</span>
         <span class="sub">${esc(song.artist || (song.type ? song.type.toUpperCase() : ''))}</span>`;
     return `<div class="row ${editing ? 'editing' : ''}" data-list="${list.id}" data-song="${song.id}" data-index="${index}">
+      ${editing ? `<span class="drag-handle" title="Arraste para reordenar" aria-label="Arraste para reordenar ${esc(song.name)}">
+        <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>
+      </span>` : ''}
       <span class="index">${index + 1}</span>
       ${editing
         ? `<div class="main edit-target" aria-label="Arraste para reordenar ${esc(song.name)}">${content}</div>`
         : `<button class="main" data-act="play-list-song" data-list="${list.id}" data-index="${index}">${content}</button>`}
       ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
       ${editing ? `<div class="actions">
-        <button class="icon-btn danger" data-act="remove-from-list" data-list="${list.id}" data-index="${index}" aria-label="Remover do repertório">✕</button>
+        <button class="icon-btn danger" data-act="remove-from-list" data-list="${list.id}" data-index="${index}" aria-label="Remover do repertório" title="Remover do repertório">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
       </div>` : ''}
     </div>`;
   }).join('');
@@ -2029,16 +2453,22 @@ function listCard(list) {
         <span class="sub">${list.items.length} música(s)${editing ? ' · editando' : (expanded ? '' : ' · toque para abrir')}</span>
       </button>
       <div class="actions" data-act="noop">
-        <button class="primary" data-act="play-list" data-list="${list.id}" aria-label="Tocar repertório">▶<span class="label"> Tocar</span></button>
+        <button class="primary" data-act="play-list" data-list="${list.id}" aria-label="Tocar repertório">
+          <svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg><span class="label"> Tocar</span>
+        </button>
         <button data-act="edit-list" data-list="${list.id}">${editing ? 'Concluir' : 'Editar'}</button>
         <button data-act="export-list" data-list="${list.id}" ${list.items.length ? '' : 'disabled'}
-          aria-label="Exportar repertório em zip" title="Exportar repertório">⤓<span class="label"> Exportar</span></button>
-        <button class="danger" data-act="delete-list" data-list="${list.id}" aria-label="Excluir repertório">🗑</button>
+          aria-label="Exportar repertório em zip" title="Exportar repertório">
+          <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg><span class="label"> Exportar</span>
+        </button>
+        <button class="danger" data-act="delete-list" data-list="${list.id}" aria-label="Excluir repertório" title="Excluir repertório">
+          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+        </button>
       </div>
     </div>
     ${expanded ? (rows
       ? `<div class="list-songs">${rows}</div>
-        ${editing ? '<p class="hint drag-hint">Segure e arraste a música para reordenar. Toque em ✕ para remover.</p>' : ''}`
+        ${editing ? '<p class="hint drag-hint">Arraste pela alça ⠿ para reordenar. Toque em ✕ para remover.</p>' : ''}`
       : '<div class="empty" style="padding:22px 12px">Repertório vazio. Toque em Editar para adicionar músicas.</div>') : ''}
     ${editing ? `<div class="add-box">
       <input type="search" data-addq="${list.id}" placeholder="Digite para buscar e adicionar…"
@@ -2152,6 +2582,7 @@ async function createList() {
     rememberOpenList();
     addQ[list.id] = '';
     render();
+    pushNav('list', { view: 'lists', openList: list.id });
     requestAnimationFrame(() => {
       const field = document.querySelector('[data-addq="' + list.id + '"]');
       if (field) field.focus();
@@ -2183,6 +2614,9 @@ async function toggleList(list) {
   if (opening && editingList && editingList !== list.id) editingList = null;
   rememberOpenList();
   render();
+  if (opening) pushNav('list', { view: 'lists', openList: list.id });
+  else backNav('list');
+  saveSession();
 }
 
 async function toggleEditList(list) {
@@ -2250,11 +2684,22 @@ async function reorderList(list, orderedIds) {
 }
 
 async function removeListItem(list, index) {
-  list.items.splice(index, 1);
+  const [removedId] = list.items.splice(index, 1);
   list.updatedAt = Date.now();
   try {
     await putOne('lists', list);
     render();
+    if (removedId) {
+      toastWithAction('Música removida do repertório.', 'Desfazer', async () => {
+        const target = listById(list.id);
+        if (!target) return;
+        target.items.splice(Math.min(index, target.items.length), 0, removedId);
+        target.updatedAt = Date.now();
+        await putOne('lists', target);
+        render();
+        toast('Música devolvida ao repertório.');
+      });
+    }
   } catch (err) {
     console.error(err);
     toast('Não foi possível remover a música.', 'error');
@@ -2272,7 +2717,13 @@ async function deleteList(list) {
     }
     if (editingList === list.id) editingList = null;
     render();
-    toast('Repertório excluído.');
+    if (historyState().openList === list.id) backNav('list');
+    toastWithAction('Repertório excluído.', 'Desfazer', async () => {
+      await putOne('lists', list);
+      if (!listById(list.id)) lists.push(list);
+      render();
+      toast('Repertório restaurado.');
+    });
   } catch (err) {
     console.error(err);
     toast('Não foi possível excluir o repertório.', 'error');
@@ -2455,12 +2906,22 @@ async function imageBlobToPng(blob) {
   if (!window.createImageBitmap) throw new Error('Este navegador não consegue converter esta imagem.');
   const bitmap = await createImageBitmap(blob);
   try {
+    let width = bitmap.width;
+    let height = bitmap.height;
+    // Evita estourar a memória ao converter fotos de celular muito grandes.
+    if (width * height > MAX_IMAGE_PIXELS) {
+      const factor = Math.sqrt(MAX_IMAGE_PIXELS / (width * height));
+      width = Math.max(1, Math.round(width * factor));
+      height = Math.max(1, Math.round(height * factor));
+    }
     const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
+    canvas.width = width;
+    canvas.height = height;
     const context = canvas.getContext('2d');
     if (!context) throw new Error('Não foi possível preparar a imagem.');
-    context.drawImage(bitmap, 0, 0);
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, width, height);
+    context.drawImage(bitmap, 0, 0, width, height);
     const png = await new Promise((resolve, reject) => {
       canvas.toBlob((result) => {
         if (result) resolve(result);
@@ -2787,8 +3248,27 @@ async function sharePendingExport() {
 }
 
 function showModal() {
-  $('#modal').classList.add('show');
-  $('#modal').setAttribute('aria-hidden', 'false');
+  const modal = $('#modal');
+  if (!modal.classList.contains('show')) {
+    modalReturnFocus = document.activeElement;
+    closeViewerMenu({ fromHistory: true, silent: true });
+    if (historyState().cifras === 'menu') {
+      const current = historyState();
+      try { history.replaceState({ cifras: 'modal', depth: Number(current.depth) || 1, view: current.view || view, t: Date.now() }, ''); } catch (err) { pushNav('modal'); }
+    } else {
+      pushNav('modal');
+    }
+  }
+  modal.classList.add('show');
+  modal.setAttribute('aria-hidden', 'false');
+  requestAnimationFrame(() => {
+    const box = $('#modalBody');
+    if (!box) return;
+    const first = box.querySelector('input, select, textarea, button');
+    if (first) {
+      try { first.focus({ preventScroll: true }); } catch (err) { first.focus(); }
+    }
+  });
 }
 
 /* ============================================================
@@ -2819,8 +3299,7 @@ function openEdit(song) {
         : `<button class="danger" data-act="delete-song">Excluir do aparelho</button>`}
     </div>
   `;
-  $('#modal').classList.add('show');
-  $('#modal').setAttribute('aria-hidden', 'false');
+  showModal();
   requestAnimationFrame(() => {
     const nameInput = $('#editName');
     if (nameInput) {
@@ -2830,11 +3309,37 @@ function openEdit(song) {
   });
 }
 
-function closeModal() {
-  $('#modal').classList.remove('show');
-  $('#modal').setAttribute('aria-hidden', 'true');
+function closeModal(options = {}) {
+  const modal = $('#modal');
+  const wasOpen = modal.classList.contains('show');
+  modal.classList.remove('show');
+  modal.setAttribute('aria-hidden', 'true');
   editingSongId = null;
   pendingExport = null;
+  if (wasOpen && modalReturnFocus && document.contains(modalReturnFocus)) {
+    try { modalReturnFocus.focus({ preventScroll: true }); } catch (err) { /* ignore */ }
+  }
+  modalReturnFocus = null;
+  if (wasOpen && !options.fromHistory) backNav('modal');
+  saveSession();
+}
+
+function trapModalFocus(event) {
+  const modal = $('#modal');
+  if (!modal.classList.contains('show')) return;
+  const focusable = Array.from(modal.querySelectorAll(
+    'button:not([disabled]):not([hidden]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  )).filter((el) => el.offsetParent !== null || el === document.activeElement);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 async function saveEdit() {
@@ -2878,6 +3383,15 @@ async function deleteSong(song) {
     (count ? '\n\nEla também será removida de ' + count + ' repertório(s).' : '');
   if (!confirm(warning)) return;
 
+  const snapshot = JSON.parse(JSON.stringify(song));
+  const affectedLists = lists
+    .filter((list) => list.items.includes(song.id))
+    .map((list) => ({ ...list, items: list.items.slice() }));
+  let keptBlob = null;
+  if (!mapped) {
+    try { keptBlob = await loadFile(song); } catch (err) { /* ignore */ }
+  }
+
   try {
     // Cifras mapeadas não são apagadas do tablet; ficam ocultas para não voltar na próxima leitura.
     if (mapped && song.folderPath) {
@@ -2892,7 +3406,30 @@ async function deleteSong(song) {
     }
     closeModal();
     render();
-    toast(mapped ? 'Oculta da biblioteca. O arquivo continua na pasta.' : 'Cifra excluída do aparelho.');
+    toastWithAction(
+      mapped ? 'Oculta da biblioteca. O arquivo continua na pasta.' : 'Cifra excluída do aparelho.',
+      'Desfazer',
+      async () => {
+        if (mapped && snapshot.folderPath) {
+          setHiddenPaths(hiddenPaths().filter((path) => path !== snapshot.folderPath));
+        }
+        await saveSongRecord(snapshot, keptBlob, snapshot.text || '');
+        if (!songById(snapshot.id)) songs.push(snapshot);
+        for (const oldList of affectedLists) {
+          const target = listById(oldList.id);
+          if (target) {
+            target.items = oldList.items;
+            target.updatedAt = Date.now();
+            await putOne('lists', target);
+          } else {
+            lists.push(oldList);
+            await putOne('lists', oldList);
+          }
+        }
+        render();
+        toast('Cifra restaurada.');
+      }
+    );
   } catch (err) {
     console.error(err);
     toast('Não foi possível excluir a cifra.', 'error');
@@ -3043,7 +3580,7 @@ async function preloadSong(song, token) {
 
     let doc;
     try {
-      doc = await pdfjsLib.getDocument({ data: await blob.arrayBuffer() }).promise;
+      doc = await pdfjsLib.getDocument({ data: await blob.arrayBuffer(), ...PDF_OPTIONS }).promise;
     } catch (err) {
       console.warn('Não foi possível pré-carregar a cifra ' + song.name, err);
       return;
@@ -3070,7 +3607,7 @@ async function preloadSong(song, token) {
 function startPreloadQueue() {
   const token = ++preloadToken;
   const ids = [];
-  for (let offset = 1; offset < queue.length; offset++) {
+  for (let offset = 1; offset <= PRELOAD_RADIUS; offset++) {
     if (qi + offset < queue.length) ids.push(queue[qi + offset]);
     if (qi - offset >= 0) ids.push(queue[qi - offset]);
   }
@@ -3085,19 +3622,31 @@ function startPreloadQueue() {
   })();
 }
 
-async function openViewer() {
+async function openViewer(options = {}) {
   if (!queue.length) return;
   clearPreloadedQueue();
   viewerOpen = true;
+  pushNav('viewer');
   const viewer = $('#viewer');
   viewer.classList.add('show');
   viewer.setAttribute('aria-hidden', 'false');
+  updateWakeLock();
   await showSong();
   if (queueSource === 'list') startPreloadQueue();
+  if (options.scrollTop || options.scrollLeft) {
+    requestAnimationFrame(() => {
+      const body = $('#viewerBody');
+      if (!body) return;
+      body.scrollTop = Math.max(0, Number(options.scrollTop) || 0);
+      body.scrollLeft = Math.max(0, Number(options.scrollLeft) || 0);
+    });
+  }
+  saveSession();
 }
 
-function closeViewer() {
-  if (annotating && annotationHistory.length &&
+function closeViewer(options = {}) {
+  if (!viewerOpen) return;
+  if (!options.fromHistory && annotating && annotationHistory.length &&
     !confirm('Descartar as anotações que ainda não foram salvas?')) return;
   stopAnnotating();
   viewerOpen = false;
@@ -3115,8 +3664,67 @@ function closeViewer() {
   const viewer = $('#viewer');
   viewer.classList.remove('show');
   viewer.setAttribute('aria-hidden', 'true');
+  closeViewerMenu({ fromHistory: true, silent: true });
   $('#viewerBody').innerHTML = '';
   $('#viewerTitle').textContent = '';
+  updateWakeLock();
+  if (!options.fromHistory) backNav('viewer');
+  saveSession();
+}
+
+function closeViewerMenu(options = {}) {
+  const menu = $('#viewerMenu');
+  const moreBtn = $('#viewerMoreBtn');
+  if (!menu) return;
+  const wasOpen = !menu.hidden;
+  menu.hidden = true;
+  if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
+  if (wasOpen && !options.fromHistory && !options.silent) backNav('menu');
+}
+
+function openViewerMenu() {
+  const menu = $('#viewerMenu');
+  const moreBtn = $('#viewerMoreBtn');
+  if (!menu || !menu.hidden) return;
+  menu.hidden = false;
+  if (moreBtn) moreBtn.setAttribute('aria-expanded', 'true');
+  pushNav('menu');
+}
+
+function openPageJump() {
+  if (!currentDoc || !pageElements.length) return;
+  const body = $('#viewerBody');
+  const bodyRect = body.getBoundingClientRect();
+  let current = 1;
+  for (const page of pageElements) {
+    const rect = page.getBoundingClientRect();
+    if (rect.bottom > bodyRect.top + 8) {
+      current = Number(page.dataset.page) || 1;
+      break;
+    }
+  }
+  const answer = window.prompt('Ir para a página (1–' + pageElements.length + '):', String(current));
+  if (answer == null) return;
+  const number = Math.max(1, Math.min(pageElements.length, Math.round(Number(answer)) || 1));
+  const page = pageElements[number - 1];
+  if (page) {
+    page.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    saveSessionSoon();
+  }
+}
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else if (document.documentElement.requestFullscreen) {
+      await document.documentElement.requestFullscreen();
+    } else {
+      toast('Este navegador não permite tela cheia.', 'error');
+    }
+  } catch (err) {
+    toast('Não foi possível entrar em tela cheia.', 'error');
+  }
 }
 
 async function showSong() {
@@ -3164,10 +3772,10 @@ async function showSong() {
     const needsReconnect = !dirHandle;
     if (song.folderPath && needsReconnect) {
       body.innerHTML = '<div class="viewer-msg">A pasta das cifras não está conectada.<br>' +
-        'Toque em “📁 Pasta das cifras” e depois em “Reconectar” para liberar o acesso.</div>';
+        'Toque em “Pasta das cifras” e depois em “Reconectar” para liberar o acesso.</div>';
     } else if (song.folderPath) {
       body.innerHTML = '<div class="viewer-msg">O arquivo não foi encontrado na pasta.<br>' +
-        'Toque em “📁 Pasta das cifras” e depois em “Atualizar lista”.</div>';
+        'Toque em “Pasta das cifras” e depois em “Atualizar lista”.</div>';
     } else {
       body.innerHTML = '<div class="viewer-msg">O arquivo não foi encontrado neste aparelho.<br>Importe novamente.</div>';
     }
@@ -3198,7 +3806,7 @@ async function showSong() {
         }
       }
       if (!doc) {
-        doc = await pdfjsLib.getDocument({ data: await blob.arrayBuffer() }).promise;
+        doc = await pdfjsLib.getDocument({ data: await blob.arrayBuffer(), ...PDF_OPTIONS }).promise;
         if (token !== renderGeneration) {
           destroyPdfDoc(doc);
           return;
@@ -3227,9 +3835,10 @@ async function showSong() {
       applyImageZoom();
     } else {
       body.innerHTML = '<div class="viewer-msg">Arquivos .doc antigos não abrem no navegador.<br>' +
-        'Use “✎ Abrir” para baixar e edite no Word, salvando como .docx ou PDF.</div>';
+        'Use “Mais opções → Baixar cópia” para editar no Word e salvar como .docx ou PDF.</div>';
     }
     updateAnnotateButton(song);
+    prunePreload();
 
     // Prepara a busca pelo texto aos poucos, sem atrasar a abertura.
     if (song.folderPath && !song.text && (song.type === 'pdf' || song.type === 'docx')) {
@@ -3239,7 +3848,7 @@ async function showSong() {
     console.error('Falha ao abrir a cifra', err);
     if (token === renderGeneration) {
       body.innerHTML = '<div class="viewer-msg">Não foi possível abrir este arquivo.<br>' +
-        'Tente baixá-lo com “✎ Abrir”.</div>';
+        'Tente baixá-lo em “Mais opções → Baixar cópia”.</div>';
     }
   }
 }
@@ -3524,6 +4133,7 @@ function updatePinchZoom(touches) {
 function updateAnnotateButton(song) {
   const btn = $('#annotateBtn');
   const restore = $('#restorePdfBtn');
+  const jump = $('#pageJumpBtn');
   const can = Boolean(song && song.type === 'pdf' && !song.missing);
   if (btn) {
     btn.hidden = !can;
@@ -3533,6 +4143,7 @@ function updateAnnotateButton(song) {
       : 'Anotar no PDF com a caneta ou o dedo';
   }
   if (restore) restore.hidden = !can;
+  if (jump) jump.hidden = !can;
 }
 
 function stopAnnotating() {
@@ -3980,9 +4591,33 @@ async function saveAnnotations() {
       if (!page) continue;
       const frac = 0.05 + (i / Math.max(1, pagesWithStrokes.length)) * 0.5;
       setProgress(frac, 'Gerando anotação ' + (i + 1) + '/' + pagesWithStrokes.length + '…');
-      const pngBytes = await renderAnnotationPng(strokes, page.getWidth(), page.getHeight());
+      // A página pode estar rotacionada no PDF; o desenho foi feito na
+      // orientação exibida, então gira a imagem ao contrário ao gravar.
+      const rotation = ((Number(page.getRotation().angle) || 0) % 360 + 360) % 360;
+      const box = typeof page.getCropBox === 'function' ? page.getCropBox() : page.getMediaBox();
+      const rotated = rotation === 90 || rotation === 270;
+      const drawWidth = rotated ? box.height : box.width;
+      const drawHeight = rotated ? box.width : box.height;
+      const pngBytes = await renderAnnotationPng(strokes, drawWidth, drawHeight);
       const png = await pdfDoc.embedPng(pngBytes);
-      page.drawImage(png, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
+      const draw = { width: drawWidth, height: drawHeight };
+      if (rotation === 90) {
+        draw.x = box.x + box.width;
+        draw.y = box.y;
+        draw.rotate = window.PDFLib.degrees(90);
+      } else if (rotation === 180) {
+        draw.x = box.x + box.width;
+        draw.y = box.y + box.height;
+        draw.rotate = window.PDFLib.degrees(180);
+      } else if (rotation === 270) {
+        draw.x = box.x;
+        draw.y = box.y + box.height;
+        draw.rotate = window.PDFLib.degrees(270);
+      } else {
+        draw.x = box.x;
+        draw.y = box.y;
+      }
+      page.drawImage(png, draw);
     }
     setProgress(0.65, 'Gravando no arquivo original...');
     const out = await pdfDoc.save();
@@ -3995,7 +4630,9 @@ async function saveAnnotations() {
     annotationHistory = [];
     activeAnnotation = null;
     stopAnnotating();
-    await showSong();
+    if (viewerOpen && currentSong() && currentSong().id === song.id) {
+      await showSong();
+    }
     setProgress(null);
     toast('Anotações salvas no arquivo original.');
   } catch (err) {
@@ -4159,7 +4796,7 @@ async function shareCurrent() {
   if (canShare) {
     try {
       await navigator.share({ files: [file], title: song.name, text: song.name });
-      toast('Se o Samsung Notes não aparecer, use 📂 Localizar para abrir o arquivo pela pasta.');
+      toast('Se o Samsung Notes não aparecer, use “Mais opções → Localizar arquivo”.');
       return;
     } catch (err) {
       if (err && err.name === 'AbortError') return;
@@ -4168,7 +4805,7 @@ async function shareCurrent() {
   }
 
   downloadBlob(blob, song.file);
-  toast('Compartilhamento indisponível: o arquivo foi baixado. Use 📂 Localizar para abrir pela pasta.');
+  toast('Compartilhamento indisponível: o arquivo foi baixado. Use “Mais opções → Localizar arquivo”.');
 }
 
 /* ============================================================
@@ -4184,13 +4821,19 @@ function bindEvents() {
   });
 
   $('#tabLibrary').addEventListener('click', () => {
-    view = 'lib';
-    render();
+    setView('lib');
   });
 
   $('#tabLists').addEventListener('click', () => {
-    view = 'lists';
-    render();
+    setView('lists');
+  });
+
+  main.addEventListener('change', (event) => {
+    if (event.target.id === 'sortMode') {
+      sortMode = event.target.value;
+      render();
+      saveSession();
+    }
   });
 
   $('#themeBtn').addEventListener('click', () => {
@@ -4212,6 +4855,17 @@ function bindEvents() {
     importFiles(event.target.files);
     event.target.value = '';
   });
+
+  const backupInput = $('#backupInput');
+  if (backupInput) {
+    backupInput.addEventListener('change', async (event) => {
+      const file = event.target.files && event.target.files[0];
+      event.target.value = '';
+      if (!file) return;
+      closeModal();
+      await importDbFromFolder({ file });
+    });
+  }
 
   const folderInput = $('#folderInput');
   if (folderInput) {
@@ -4304,18 +4958,18 @@ function bindEvents() {
     if (list && box) box.innerHTML = addResultsHtml(list);
   });
 
-  /* Arrastar e soltar para reordenar (funciona com toque e mouse). */
+  /* Arrastar e soltar para reordenar (funciona com toque e mouse).
+     Só começa pela alça, para não bloquear a rolagem da lista. */
   main.addEventListener('pointerdown', (event) => {
     if (dragState) return;
-    const row = event.target.closest('.row[data-index]');
+    const handle = event.target.closest('.drag-handle');
+    if (!handle) return;
+    const row = handle.closest('.row[data-index]');
     if (!row) return;
     const container = row.parentElement;
     const listEl = row.closest('[data-list]');
     const list = listEl ? listById(listEl.dataset.list) : null;
-    if (!row || !container || !list || editingList !== list.id) return;
-    if (event.target.closest('[data-act="remove-from-list"]')) return;
-    if (event.target.closest('[data-act="play-list-song"]')) return;
-    if (event.target.closest('a') || event.target.closest('input') || event.target.closest('select') || event.target.closest('textarea')) return;
+    if (!container || !list || editingList !== list.id) return;
 
     event.preventDefault();
     dragState = {
@@ -4329,7 +4983,7 @@ function bindEvents() {
     row.classList.add('dragging');
     document.body.classList.add('dragging-row');
     try {
-      row.setPointerCapture(event.pointerId);
+      handle.setPointerCapture(event.pointerId);
     } catch (err) { /* ignore */ }
   });
 
@@ -4435,6 +5089,11 @@ function bindEvents() {
       } else if (action === 'folder-restore') {
         closeModal();
         await importDbFromFolder();
+      } else if (action === 'backup-download') {
+        await exportBackupFile();
+      } else if (action === 'backup-import') {
+        const input = $('#backupInput');
+        if (input) input.click();
       } else if (action === 'folder-forget') {
         if (confirm('Esquecer a pasta "' +
           ((dirHandle || pendingDirHandle) ? (dirHandle || pendingDirHandle).name : '') +
@@ -4559,8 +5218,38 @@ function bindEvents() {
   const restorePdfBtn = $('#restorePdfBtn');
   if (restorePdfBtn) restorePdfBtn.addEventListener('click', restoreCurrentOriginal);
 
+  const viewerMoreBtn = $('#viewerMoreBtn');
+  const viewerMenu = $('#viewerMenu');
+  if (viewerMoreBtn && viewerMenu) {
+    viewerMoreBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (viewerMenu.hidden) openViewerMenu();
+      else closeViewerMenu();
+    });
+    viewerMenu.addEventListener('click', (event) => {
+      if (event.target.closest('button')) closeViewerMenu();
+    });
+    document.addEventListener('click', (event) => {
+      if (!viewerMenu.hidden && !event.target.closest('.viewer-menu-wrap')) {
+        closeViewerMenu();
+      }
+    });
+  }
+
+  const pageJumpBtn = $('#pageJumpBtn');
+  if (pageJumpBtn) pageJumpBtn.addEventListener('click', openPageJump);
+  const fullscreenBtn = $('#fullscreenBtn');
+  if (fullscreenBtn) fullscreenBtn.addEventListener('click', toggleFullscreen);
+
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab') trapModalFocus(event);
+
     if (event.key === 'Escape') {
+      const vMenu = $('#viewerMenu');
+      if (vMenu && !vMenu.hidden) {
+        closeViewerMenu();
+        return;
+      }
       if ($('#modal').classList.contains('show')) {
         closeModal();
         return;
@@ -4594,6 +5283,30 @@ function bindEvents() {
     if (!viewerOpen) return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(refreshZoom, 200);
+  });
+
+  viewerBody.addEventListener('scroll', saveSessionSoon, { passive: true });
+  window.addEventListener('popstate', handlePopState);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      saveSession();
+      if (viewerOpen) clearPreloadedQueue();
+      updateWakeLock();
+      return;
+    }
+    updateWakeLock();
+    if (viewerOpen) {
+      refreshZoom();
+      if (queueSource === 'list') startPreloadQueue();
+    }
+  });
+
+  window.addEventListener('pagehide', saveSession);
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    updateWakeLock();
+    if (viewerOpen) refreshZoom();
   });
 
   window.addEventListener('pointermove', onAnnotationPointerMove);
@@ -4669,7 +5382,9 @@ function registerServiceWorker() {
     console.warn('Service worker não registrado.', err);
   });
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (hadController) toast('Nova versão disponível. Feche e abra o app para atualizar.');
+    if (hadController) {
+      toastWithAction('Nova versão disponível.', 'Atualizar', () => location.reload(), 15000);
+    }
   });
 }
 
@@ -4699,7 +5414,11 @@ async function init() {
     toast('Não foi possível ler os dados salvos. O app continua, mas sem os dados antigos.', 'error');
   }
 
+  const session = readSession();
+  applySessionUi(session);
   render();
+  sessionReady = true;
+  initHistory();
   registerServiceWorker();
 
   // Revincula a pasta escolhida e relê os arquivos que estiverem nela.
@@ -4708,10 +5427,19 @@ async function init() {
     if (dirHandle) {
       await scanLibraryFolder({ silent: true });
     } else if (pendingDirHandle) {
-      toast('Toque em 📁 para liberar o acesso à pasta das cifras.');
+      toast('Toque em Pasta das cifras para liberar o acesso.');
     }
   } catch (err) {
     console.warn('Pasta das cifras não revinculada.', err);
+  }
+
+  // Reabre a cifra e a posição em que o usuário estava antes de minimizar.
+  if (session && session.viewer) {
+    try {
+      await restoreViewerSession(session);
+    } catch (err) {
+      console.warn('Não foi possível retomar a cifra anterior.', err);
+    }
   }
 
   if (location.protocol === 'file:') {

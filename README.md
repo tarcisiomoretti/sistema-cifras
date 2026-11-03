@@ -10,17 +10,20 @@ Esta é a versão corrigida do protótipo descrito em `Sistema de Cifras o que f
 - **Reconexão e caminhos**: depois de reiniciar ou reinstalar, se o navegador deixar a pasta pendente de permissão, abrir uma cifra pede o acesso em vez de dizer que o arquivo sumiu. Arquivos que mudaram de pasta/nome são relocalizados pelo nome e tamanho, mantendo ID, repertórios, etiquetas e favoritos.
 - **Banco na pasta**: o app grava automaticamente `cifras-backup.json` na pasta escolhida (metadados, repertórios, textos, ocultos e arquivos importados). Serve para sincronizar a pasta com o OneDrive e restaurar em outro aparelho. Numa instalação nova, ao escolher uma pasta que já tenha esse arquivo, o app restaura o banco automaticamente antes de gravar.
 - Importar PDF, DOCX, DOC, PNG e JPG avulsos (arrastando ou pelo botão). Com uma pasta conectada, o arquivo original é salvo nela; sem pasta, fica no armazenamento interno do app.
-- **Anotar no PDF**: abra a cifra e toque em **✏ Anotar** para escrever com o dedo ou a caneta, com pressão e traço mais suave, escolher cor/espessura, desfazer, usar a **borracha** (botão do S Pen ou botão ⌫ Borracha) e **Salvar no PDF**. As anotações são gravadas no próprio arquivo original (na pasta ou no armazenamento interno). Antes da primeira anotação, o app guarda uma cópia limpa do PDF; o botão **↺ Remover anotações** restaura essa cópia.
-- **Localizar arquivo**: o botão **📂 Localizar** mostra o caminho do arquivo dentro da pasta e permite copiá-lo, para abrir no Meus Arquivos → **Abrir com** → Samsung Notes. O navegador não consegue iniciar o Samsung Notes diretamente no arquivo da pasta.
+- **Anotar no PDF**: abra a cifra e toque em **Anotar** para escrever com o dedo ou a caneta, com pressão e traço mais suave, escolher cor/espessura, desfazer, usar a **borracha** (botão do S Pen ou botão **Borracha**) e **Salvar no PDF**. As anotações são gravadas no próprio arquivo original (na pasta ou no armazenamento interno), inclusive em PDFs com páginas giradas. Antes da primeira anotação, o app guarda uma cópia limpa do PDF; **Mais opções → Remover anotações** restaura essa cópia.
+- **Localizar arquivo**: em **Mais opções → Localizar arquivo**, o app mostra o caminho do arquivo dentro da pasta e permite copiá-lo, para abrir no Meus Arquivos → **Abrir com** → Samsung Notes. O navegador não consegue iniciar o Samsung Notes diretamente no arquivo da pasta.
 - **Excluir sem perder o original**: para cifras da pasta, o app separa **Ocultar da biblioteca** (mantém o arquivo) de **Apagar da pasta** (remove definitivamente, com confirmação).
 - Busca instantânea por nome, artista, tom, etiqueta e texto da letra (todas as páginas dos PDFs; a busca pelo texto é preparada aos poucos, ao abrir cada cifra, ou pelo botão **Preparar busca pelo texto**).
 - Etiquetas, favoritas e edição de nome/artista/tom.
 - Repertórios recolhíveis: toque no nome para expandir e ver todas as músicas.
-- Repertórios com adicionar, arrastar para reordenar, remover e tocar em sequência.
+- Repertórios com adicionar, reordenar pela alça de arraste, remover e tocar em sequência. Ao remover uma música ou excluir uma cifra/repertório, o aviso permite **Desfazer**.
 - Exportar um repertório em `.zip` (arquivos originais) ou em um **PDF único** com as cifras em PDF e imagens, para baixar ou compartilhar. O PDF único padroniza todas as páginas no mesmo tamanho A4 (retrato ou paisagem, conforme a primeira cifra).
-- Modo palco com PDF renderizado sob demanda, imagens, zoom, fundo invertido, troca de música pelos botões ◀ ▶, setas do teclado e deslize horizontal. Ao abrir uma cifra de um repertório, as demais cifras daquele repertório são pré-carregadas em segundo plano. A pinsa de dois dedos usa o zoom do próprio app e mantém a barra de botões fixa no topo; o zoom de página do navegador fica desativado.
-- Download do arquivo original e compartilhamento pelo menu do aparelho.
-- No visualizador, **↗ Abrir em outro app** tenta compartilhar o arquivo; se o Samsung Notes não aparecer no menu, use **📂 Localizar** para abrir pela pasta no Meus Arquivos. **⤓ Baixar** guarda uma cópia em Downloads.
+- Modo palco com PDF renderizado sob demanda, imagens, zoom, fundo invertido, troca de música pelos botões ◀ ▶, setas do teclado e deslize horizontal. Só as cifras vizinhas do repertório são pré-carregadas; as distantes são liberadas para economizar memória. A pinsa de dois dedos usa o zoom do próprio app e mantém a barra de botões fixa no topo. **Mais opções → Ir para página** salta para uma página do PDF e **Tela cheia** esconde as barras do navegador quando disponível. A tela fica acesa enquanto o visualizador está aberto, se o navegador permitir.
+- Download do arquivo original e compartilhamento pelo menu do aparelho, em **Mais opções**. Ordenação da biblioteca por nome, mais recentes, artista ou tipo de arquivo.
+- No visualizador, **Mais opções → Abrir em outro app** tenta compartilhar o arquivo; se o Samsung Notes não aparecer no menu, use **Localizar arquivo** para abrir pela pasta no Meus Arquivos. **Baixar cópia** guarda uma cópia em Downloads.
+- **Botão voltar do Android**: fecha primeiro a anotação, o menu, o modal ou o visualizador; em Repertórios volta para a Biblioteca e, na tela inicial, pede um segundo toque para sair do app.
+- **Sessão preservada**: ao minimizar ou depois de o Android encerrar o app, voltam a aba, a busca, a ordenação, o zoom, o repertório aberto e a cifra com a posição de leitura (por até 12 h).
+- **Backup portátil**: além do `cifras-backup.json` na pasta, dá para **baixar** e **importar** o backup como `.json` em qualquer aparelho e ver o espaço usado pelo app.
 - Tema claro/escuro salvo.
 - Funciona **offline** depois da primeira visita, inclusive abrindo PDFs e imagens.
 - Instalável como PWA quando servido por HTTPS.
@@ -63,7 +66,7 @@ Não há build nem dependências de CDN. As bibliotecas de PDF, DOCX, zip e jun�
 
 ### Pasta das cifras
 
-O botão 📁 abre a tela da pasta. O app usa a **File System Access API** do navegador
+O botão **Pasta das cifras** abre a tela da pasta. O app usa a **File System Access API** do navegador
 (`showDirectoryPicker`) para pedir acesso a uma pasta do aparelho. A escolha fica guardada
 no IndexedDB; ao abrir o app de novo, o navegador pode pedir para confirmar o acesso —
 basta tocar em **Reconectar**.
@@ -82,7 +85,7 @@ Tudo fica no IndexedDB do navegador, na base `cifras` (versão 4):
 
 - `songs` — metadados (nome, artista, tom, etiquetas, favorita, origem, caminho na pasta, hash, datas).
 - `files` — arquivos importados como cópia em `Blob` (as cifras mapeadas da pasta **não** são copiadas).
-- `originals` — cópia limpa de PDFs internos antes da primeira anotação, para o botão **↺ Remover anotações**.
+- `originals` — cópia limpa de PDFs internos antes da primeira anotação, para **Remover anotações**.
 - `texts` — texto extraído para a busca.
 - `lists` — repertórios e ordem das músicas.
 - `handles` — a referência à pasta escolhida (File System Access API).
@@ -100,18 +103,18 @@ Os campos `source`, `folderPath`, `missing` e `hash` identificam a origem e o es
 ## Limitações conhecidas
 
 - A pasta só pode ser mapeada em navegadores com a **File System Access API** (Chrome/Edge no Android, tablet e computador). Sem essa API, use **Importar arquivos / pasta** (cópia).
-- O navegador pode pedir para liberar o acesso à pasta de novo depois de fechar; toque em 📁 → **Reconectar**. Depois de reconectar, as cifras são abertas pelo caminho salvo; a lista inteira só é relida em **Atualizar lista**.
+- O navegador pode pedir para liberar o acesso à pasta de novo depois de fechar; toque em **Pasta das cifras → Reconectar**. Depois de reconectar, as cifras são abertas pelo caminho salvo; a lista inteira só é relida em **Atualizar lista**.
 - Cada arquivo importado tem limite de 100 MB. O zip e o PDF único do repertório são montados na memória do aparelho; repertórios muito grandes podem demorar ou falhar em tablets com pouca memória.
 - O PDF único inclui as cifras em PDF e imagens PNG/JPEG (WebP é convertido). Todas as páginas saem no mesmo tamanho A4; páginas com proporção diferente são reduzidas e centralizadas, sem corte. DOC/DOCX ficam de fora e o app avisa quais são; use o zip para levá-las.
 - Ao abrir o app por `http://IP:8000`, o service worker e a instalação como PWA não funcionam. Além disso, o IndexedDB é separado por endereço e porta: se o IP do computador mudar, o tablet enxerga outro site e a biblioteca parece vazia. Para uso real, use um endereço HTTPS fixo.
 - `.doc` antigo é listado e pode ser baixado, mas não abre no navegador. Converta para `.docx` ou PDF.
-- O zoom de página do navegador fica desativado para a barra do visualizador não sair do lugar. Use a pinsa de dois dedos ou os botões **−** e **+** dentro do visualizador.
+- No visualizador, use a pinsa de dois dedos ou os botões **−** e **+** para aumentar a cifra sem perder a barra de botões.
 - PDFs escritos à mão (Samsung Notes) e imagens não têm texto; a busca encontra só pelo nome.
-- A anotação grava no **próprio PDF original**, como pedido. Se quiser guardar uma versão sem anotações, mantenha uma cópia do arquivo antes de salvar. Depois de salva, a anotação vira parte do PDF e não pode ser apagada separadamente pela borracha em outra sessão. O botão **↺ Remover anotações** restaura a cópia limpa guardada antes da primeira anotação feita por esta versão; PDFs anotados por versões anteriores não têm essa cópia.
-- O navegador não consegue iniciar o Samsung Notes apontando direto para um arquivo da pasta. Use **📂 Localizar** para copiar o caminho e abrir pelo Meus Arquivos, **↗ Abrir em outro app** (compartilhamento) ou **⤓ Baixar**; o Samsung Notes importa o PDF a partir daí.
+- A anotação grava no **próprio PDF original**, como pedido. Se quiser guardar uma versão sem anotações, mantenha uma cópia do arquivo antes de salvar. Depois de salva, a anotação vira parte do PDF e não pode ser apagada separadamente pela borracha em outra sessão. O botão **Remover anotações** restaura a cópia limpa guardada antes da primeira anotação feita por esta versão; PDFs anotados por versões anteriores não têm essa cópia.
+- O navegador não consegue iniciar o Samsung Notes apontando direto para um arquivo da pasta. Use **Localizar arquivo** para copiar o caminho e abrir pelo Meus Arquivos, **Abrir em outro app** (compartilhamento) ou **Baixar cópia**; o Samsung Notes importa o PDF a partir daí.
 - Não há transposição de tom.
 - O Safari pode limpar dados de sites pouco usados. Instalar na Tela de Início e manter o app em uso reduz o risco; mantenha as cifras originais na pasta mapeada.
-- O visualizador abre PDFs página a página; arquivos muito grandes ainda dependem da memória do aparelho.
+- O visualizador abre PDFs página a página, mantém só as páginas próximas na memória e libera as distantes; arquivos muito grandes ainda dependem da memória do aparelho.
 
 ## Testes feitos
 
@@ -127,7 +130,7 @@ Os campos `source`, `folderPath`, `missing` e `hash` identificam a origem e o es
 - Cópia limpa de PDF da pasta: foi gravada em `.cifras-originais/...`, restaurou o PDF sem anotações e acompanhou o arquivo quando ele mudou para uma subpasta; o caminho e o original foram atualizados.
 - Localizar arquivo: o modal mostrou o caminho relativo da pasta e as instruções; para arquivo interno, orientou a baixar.
 - Borracha: o botão do S Pen (eventos `button=5`/`buttons=32` e botão lateral como `button=2`) e o botão **⌫ Borracha** apagaram o traço; desfazer restaurou e o PDF salvou normalmente.
-- Repertório recolhível: clique no cabeçalho expande e mostra todas as músicas; na edição, a linha inteira é arrastada para reordenar.
+- Repertório recolhível: clique no cabeçalho expande e mostra todas as músicas; na edição, arraste pela alça ⠿ para reordenar sem bloquear a rolagem.
 - Importação de PDF de 3 páginas, PDF de 40 páginas e DOCX.
 - Busca sem acentos (`adoracao` encontra `adoração`).
 - Edição de metadados e reimportação com o mesmo nome, preservando nome, artista, tom e etiquetas.
@@ -141,6 +144,8 @@ Os campos `source`, `folderPath`, `missing` e `hash` identificam a origem e o es
 - Tema persistente após recarregar.
 - Migração do banco versão 1 para a versão atual.
 - Uso offline com o servidor desligado, abrindo o app e um PDF.
+- Botão voltar simulado no Firefox: fecha anotação, menu, modal e visualizador; volta de Repertórios para a Biblioteca; na raiz pede um segundo toque. A sessão foi restaurada após recarregar com a cifra e a posição de leitura.
+- Backup `.json` baixado e reimportado em teste automatizado; desfazer exclusão de cifra, repertório e remoção de música; ordenação persistida; Tab preso no modal; anotação salva em PDF com página girada.
 
 Ainda falta o teste real no tablet e no iPhone, principalmente a escolha da pasta no navegador do tablet, a anotação com caneta/dedo e a pinsa na tela sensível.
 

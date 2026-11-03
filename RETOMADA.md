@@ -14,7 +14,7 @@
 - **Dropbox desativado e removido.** O SDK, o `config.js` e todo o código de nuvem
   saíram do app. Não há mais login, sincronização, `_cifras-meta.json` nem cache
   relacionado ao Dropbox.
-- **Pasta das cifras (mapeamento local).** O botão **📁** abre a tela da pasta.
+- **Pasta das cifras (mapeamento local).** O botão **Pasta das cifras** abre a tela da pasta.
   O app usa `showDirectoryPicker` (File System Access API) para o usuário escolher
   uma pasta do tablet. A pasta fica guardada no IndexedDB e é relida ao abrir o app.
 - **A pasta vira a biblioteca.** O app varre a pasta e as subpastas e lista
@@ -28,16 +28,16 @@
   antes de gravar por cima.
 - **Importação grava na pasta.** Quando a pasta está conectada, um arquivo importado é
   salvo nela (além de aparecer na biblioteca). Sem pasta, fica no armazenamento interno.
-- **Anotação em PDF.** O visualizador ganhou **✏ Anotar**: desenhar com dedo/caneta
+- **Anotação em PDF.** O visualizador ganhou **Anotar**: desenhar com dedo/caneta
   (com pressão e eventos coalescidos do S Pen), escolher cor e espessura, desfazer,
   usar a borracha (botão do S Pen ou **⌫ Borracha**) e **Salvar no PDF**. A anotação
   é gravada no arquivo original, seja ele da pasta ou interno. Antes da primeira
-  anotação o app guarda uma cópia limpa; **↺ Remover anotações** restaura essa cópia.
-- **Localizar arquivo.** O botão **📂 Localizar** mostra o caminho relativo dentro da
+  anotação o app guarda uma cópia limpa; **Remover anotações** restaura essa cópia.
+- **Localizar arquivo.** Em **Mais opções → Localizar arquivo**, o app mostra o caminho relativo dentro da
   pasta e permite copiá-lo. O navegador não abre o Samsung Notes direto no arquivo;
   o fluxo confiável é Meus Arquivos → arquivo → **Abrir com** → Samsung Notes.
 - **Repertórios recolhíveis e arrastáveis.** Clicar no cabeçalho expande e mostra todas
-  as músicas. Em **Editar**, a linha inteira pode ser arrastada para reordenar (sem
+  as músicas. Em **Editar**, arraste pela alça ⠿ para reordenar (sem
   setinhas ou alça).
 - **Índice da pasta em cache.** A releitura automática ao abrir o app usa um índice
   salvo na última vez em que **Atualizar lista** foi tocado. Assim o boot não varre a
@@ -49,9 +49,9 @@
 - **Caminhos após reinstalar.** Se o backup guardou `Antiga/Cifra.pdf` e o arquivo agora
   está em outro caminho, a leitura seguinte relocaliza pelo nome/tamanho e mantém o
   mesmo ID, repertórios, etiquetas e favoritos, sem marcar como ausente.
-- **Abrir em outro app.** O botão **↗ Abrir em outro app** compartilha o arquivo com o
-  aparelho; se o Samsung Notes não aparecer no menu, **📂 Localizar** mostra o caminho
-  para abrir pelo Meus Arquivos. **⤓ Baixar** salva uma cópia em Downloads.
+- **Abrir em outro app.** Em **Mais opções → Abrir em outro app**, o app compartilha o arquivo com o
+  aparelho; se o Samsung Notes não aparecer no menu, **Localizar arquivo** mostra o caminho
+  para abrir pelo Meus Arquivos. **Baixar cópia** salva uma cópia em Downloads.
 - **Imagens abrem no visualizador**, com zoom, como os PDFs.
 - **Busca pelo texto** dos PDFs/DOCX é preparada aos poucos ao abrir cada cifra;
   também existe o botão **Preparar busca pelo texto** na tela da pasta.
@@ -59,7 +59,7 @@
   etiquetas, favoritas e repertórios.
 - Importação manual continua disponível (PDF, DOC, DOCX, PNG, JPG). Com pasta conectada
   ela grava o original na pasta; sem pasta, mantém a cópia no armazenamento interno.
-- O `sw.js` foi para **`cifras-v18`**.
+- O `sw.js` foi para **`cifras-v21`**.
 - **Troca de cifra no visualizador.** Os botões ◀ ▶, as setas do teclado e o deslize
   horizontal funcionam. Ao abrir uma cifra de um repertório, o app pré-carrega em
   segundo plano as demais cifras **daquele repertório**, começando pelas mais
@@ -68,8 +68,7 @@
 - **Zoom por pinsa sem perder os botões.** A pinsa na tela usa o zoom do próprio app
   dentro do visualizador; o navegador não amplia a página inteira, então a barra com
   fechar, anterior/próxima e os demais botões continua fixa no topo. O gesto de dois
-  dedos ajusta o zoom mantendo o ponto tocado como referência. O zoom de página do
-  navegador fica desativado para não deslocar a barra; use a pinsa ou os botões
+  dedos ajusta o zoom mantendo o ponto tocado como referência; use a pinsa ou os botões
   **−** e **+** para ampliar a cifra.
 - O **PDF único** do repertório agora usa **sempre o mesmo tamanho A4** em todas as
   páginas, inclusive imagens. A orientação (retrato ou paisagem) é definida pela
@@ -80,31 +79,43 @@
   recebe arquivos importados e salva anotações feitas nos PDFs. Fora essas ações
   explícitas, o app não altera nem apaga as cifras.
 
+## Navegação, sessão e memória (v21)
+
+- O botão voltar do Android usa o histórico: fecha anotação, menu, modal e visualizador;
+  em Repertórios volta à Biblioteca; na raiz pede um segundo toque para sair.
+- A sessão (aba, busca, ordenação, zoom, repertório e cifra com rolagem) é salva em
+  `localStorage` e restaurada ao reabrir, por até 12 horas.
+- O pré-carregamento ficou limitado às duas cifras vizinhas; ao ocultar o app, PDFs
+  pré-carregados e blobs são liberados. A tela fica acesa no visualizador quando o
+  navegador permite (Wake Lock).
+- Backup `.json` pode ser baixado/importado fora da pasta; a tela da pasta mostra o
+  espaço usado. Exclusões e remoções de música oferecem **Desfazer**.
+
 ## Como testar no tablet
 
 1. Atualizar o app (fechar/abrir ou puxar para atualizar).
-2. Tocar em **📁** → **Escolher pasta do tablet**.
+2. Tocar em **Pasta das cifras** → **Escolher pasta do tablet**.
 3. Escolher a pasta onde já estão as cifras.
 4. Confirmar que PDFs, DOCs, DOCXs e PNGs aparecem na lista.
 5. Abrir um PDF, um DOCX e uma imagem.
-6. Fechar e abrir o app; se o navegador pedir, tocar em **📁 → Reconectar**.
+6. Fechar e abrir o app; se o navegador pedir, tocar em **Pasta das cifras → Reconectar**.
    Abrir uma cifra antes de reconectar e confirmar que o app pede o acesso em vez de
    dizer que o arquivo sumiu.
-7. Colocar um arquivo novo na pasta e tocar em **📁 → Atualizar lista**.
+7. Colocar um arquivo novo na pasta e tocar em **Pasta das cifras → Atualizar lista**.
 8. Conferir se `cifras-backup.json` apareceu na pasta (o app pode pedir permissão
    de escrita). Alterar algo e verificar que o arquivo é atualizado.
 9. Importar um PDF pelo botão **Importar** e conferir se o arquivo apareceu na pasta.
-10. Abrir um PDF, tocar em **✏ Anotar**, fazer um traço e salvar; fechar e abrir de novo
+10. Abrir um PDF, tocar em **Anotar**, fazer um traço e salvar; fechar e abrir de novo
     para confirmar que a anotação ficou no arquivo. Testar a borracha pelo botão
-    **⌫ Borracha** e pelo botão do S Pen. Testar **↺ Remover anotações**.
+    **⌫ Borracha** e pelo botão do S Pen. Testar **Remover anotações**.
 11. Em **Editar** uma cifra da pasta, testar **Ocultar da biblioteca** e **Apagar da pasta**.
 12. Em uma instalação limpa, escolher uma pasta que já tenha `cifras-backup.json` e
     confirmar que o banco é restaurado antes de ser regravado. Movimentar um arquivo
     de subpasta e tocar em **Atualizar lista** para confirmar que o caminho é corrigido
     sem perder o repertório.
 13. Em **Repertórios**, tocar no cabeçalho para expandir; tocar em **Editar** e
-    arrastar a linha da música para conferir a nova ordem.
-14. Abrir **📂 Localizar** e testar **Copiar caminho**; abrir o arquivo pelo Meus Arquivos
+    arrastar pela alça ⠿ para conferir a nova ordem.
+14. Abrir **Mais opções → Localizar arquivo** e testar **Copiar caminho**; abrir o arquivo pelo Meus Arquivos
     com o Samsung Notes.
 15. Em um repertório, abrir uma cifra e dar zoom com dois dedos (pinsa). Confirmar que
     a barra de botões continua visível e que a cifra aumenta/diminui sem a página
@@ -123,7 +134,7 @@
   **Reconectar** resolve.
 - Ainda não há transposição de tom.
 - A borracha apaga os traços da sessão atual. Depois de salvar, a anotação vira
-  parte do PDF; use **↺ Remover anotações** para voltar à cópia original guardada
+  parte do PDF; use **Remover anotações** para voltar à cópia original guardada
   antes da primeira anotação desta versão. PDFs anotados por versões anteriores
   não têm essa cópia.
 - Repertórios grandes (zip/PDF único) ainda dependem da memória do tablet.
@@ -137,7 +148,7 @@
 ## Fluxo de publicação (lembrete)
 
 1. Alterar os arquivos.
-2. **Subir `CACHE_VERSION` em `sw.js`** a cada publicação (está em `cifras-v18`).
+2. **Subir `CACHE_VERSION` em `sw.js`** a cada publicação (está em `cifras-v21`).
 3. `git commit` + `git push origin main`.
 4. O GitHub Pages publica sozinho em ~1 minuto.
 
@@ -151,6 +162,6 @@
   (mock de `showDirectoryPicker` com PNG/DOCX em subpasta, gravação e restauração
   de `cifras-backup.json`).
 - Teste de repertório: `/tmp/opencode/smoke_repertorio.py` (expansão ao clicar e
-  arraste da linha inteira no modo de edição).
+  arraste pela alça ⠿ no modo de edição).
 - Checagem de sintaxe: `esprima` (trocar `6_000_000` por `6000000` antes de validar).
 - `gh` autenticado como `tarcisiomoretti`.
