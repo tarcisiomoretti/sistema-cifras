@@ -60,20 +60,12 @@
       <button id="invertBtn" class="icon-btn" title="Inverter cores" aria-label="Inverter cores">
         <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 0 1 0-16z"></path></svg>
       </button>
-      <button id="annotateBtn" class="icon-btn" title="Anotar no PDF com a caneta ou o dedo" aria-label="Anotar no PDF" hidden>
-        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
-        <span class="label"> Anotar</span>
-      </button>
 
       <div class="viewer-menu-wrap">
         <button id="viewerMoreBtn" class="icon-btn" title="Mais opções" aria-label="Mais opções" aria-haspopup="true" aria-expanded="false">
           <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="12" cy="12" r="2"></circle><circle cx="12" cy="5" r="2"></circle><circle cx="12" cy="19" r="2"></circle></svg>
         </button>
         <div class="dropdown-menu" id="viewerMenu" hidden>
-          <button id="restorePdfBtn" class="dropdown-item" title="Restaurar o PDF original e remover anotações salvas" hidden>
-            <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><polyline points="3 3 3 8 8 8"></polyline></svg>
-            <span>Remover anotações</span>
-          </button>
           <button id="pageJumpBtn" class="dropdown-item" title="Ir para uma página do PDF" hidden>
             <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="14" y2="17"></line></svg>
             <span>Ir para página…</span>
@@ -96,35 +88,6 @@
           </button>
         </div>
       </div>
-    </div>
-    <div class="annotation-bar" id="annotationBar" hidden>
-      <div class="annot-colors" role="group" aria-label="Cor da caneta">
-        <button class="annot-color on" data-annot-color="#111111" style="--swatch:#111111" title="Preto" aria-label="Caneta preta"></button>
-        <button class="annot-color" data-annot-color="#d11a2a" style="--swatch:#d11a2a" title="Vermelho" aria-label="Caneta vermelha"></button>
-        <button class="annot-color" data-annot-color="#1d4ed8" style="--swatch:#1d4ed8" title="Azul" aria-label="Caneta azul"></button>
-        <button class="annot-color" data-annot-color="#15803d" style="--swatch:#15803d" title="Verde" aria-label="Caneta verde"></button>
-      </div>
-      <label class="annot-size">Espessura
-        <input type="range" id="annotSize" min="1" max="10" step="1" value="3">
-      </label>
-      <button data-annot-act="undo" title="Desfazer último traço">
-        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"></path><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path></svg>
-        <span class="label">Desfazer</span>
-      </button>
-      <button data-annot-act="eraser" id="annotEraserBtn" title="Borracha (também funciona com o botão do S Pen)">
-        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"></path><path d="M22 21H7"></path><path d="m5 11 9 9"></path></svg>
-        <span class="label">Borracha</span>
-      </button>
-      <button data-annot-act="clear" title="Limpar todas as anotações desta sessão">
-        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-        <span class="label">Limpar</span>
-      </button>
-      <button data-annot-act="pan" id="annotPanBtn" title="Rolar a cifra sem desenhar">
-        <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"></path><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"></path><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"></path><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path></svg>
-        <span class="label">Rolar</span>
-      </button>
-      <button data-annot-act="cancel" title="Sair sem salvar">Cancelar</button>
-      <button class="primary" data-annot-act="save" title="Gravar as anotações no PDF original">Salvar no PDF</button>
     </div>
     <div id="viewerBody"></div>
   </section>

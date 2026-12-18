@@ -11,3 +11,10 @@ smoke-test.html
 .vscode/
 .idea/
 *.swp
+
+# Python
+__pycache__/
+*.pyc
+
+# Test artifacts
+.superpowers/

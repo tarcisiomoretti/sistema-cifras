@@ -86,16 +86,6 @@ let navSkipGuard = 0;
 let modalReturnFocus = null;
 let toastActionHandler = null;
 
-/* ---------- anotação no PDF ---------- */
-let annotating = false;
-let annotationColor = '#111111';
-let annotationWidth = 3;
-let annotationPan = false;
-let annotationTool = 'pen'; // 'pen' | 'erase'
-let annotationBusy = false;
-let annotations = new Map(); // página -> [traço]
-let annotationHistory = []; // traços na ordem em que foram desenhados
-let activeAnnotation = null; // traço sendo desenhado agora
 
 /* ---------- utilidades ---------- */
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -351,21 +341,9 @@ function handlePopState() {
 
   const hadLayers = viewerOpen || view !== 'lib' || Boolean(openList) ||
     $('#modal').classList.contains('show') ||
-    (($('#viewerMenu') && !$('#viewerMenu').hidden)) || annotating;
+    ($('#viewerMenu') && !$('#viewerMenu').hidden);
 
   if (viewerOpen && target !== 'viewer') {
-    if (annotating) {
-      // O voltar sai primeiro do modo de anotação, sem fechar a cifra.
-      if (annotationHistory.length && !confirm('Descartar as anotações que ainda não foram salvas?')) {
-        pushNav('viewer');
-        applyHistoryState(state);
-        return;
-      }
-      stopAnnotating();
-      pushNav('viewer');
-      applyHistoryState(state);
-      return;
-    }
     closeViewer({ fromHistory: true });
   }
 
@@ -2551,8 +2529,6 @@ function stepSong(delta) {
     toast(delta > 0 ? 'Esta é a última cifra.' : 'Esta é a primeira cifra.');
     return;
   }
-  if (annotating && annotationHistory.length &&
-    !confirm('Descartar as anotações que ainda não foram salvas?')) return;
   qi = target;
   showSong();
 }
@@ -3646,9 +3622,6 @@ async function openViewer(options = {}) {
 
 function closeViewer(options = {}) {
   if (!viewerOpen) return;
-  if (!options.fromHistory && annotating && annotationHistory.length &&
-    !confirm('Descartar as anotações que ainda não foram salvas?')) return;
-  stopAnnotating();
   viewerOpen = false;
   pinchState = null;
   swipeState = null;
@@ -3733,8 +3706,6 @@ async function showSong() {
     closeViewer();
     return;
   }
-  if (annotating) stopAnnotating();
-
   const token = ++renderGeneration;
   resetPdf();
   currentBlob = null;
@@ -3751,7 +3722,7 @@ async function showSong() {
     (queue.length > 1 ? (qi + 1) + '/' + queue.length + ' · ' : '') +
     song.name + (song.key ? ' · ' + song.key : '');
   updateStepButtons();
-  updateAnnotateButton(song);
+  updatePageJumpButton(song);
 
   if (song.missing) {
     // Mesmo marcada como ausente, tenta abrir: a pasta pode ter sido
@@ -4018,9 +3989,6 @@ async function renderPage(page, token, force) {
     }
 
     if (renderedPages.get(pageNumber) === record) record.task = null;
-    if (annotating) {
-      try { ensureAnnotationLayer(page); } catch (e) { /* ignore */ }
-    }
   } finally {
     renderingPages.delete(renderKey);
   }
@@ -4075,15 +4043,6 @@ function refreshZoom() {
     }
   }
 
-  for (const page of pageElements) {
-    const layer = page.querySelector('.annotation-layer');
-    if (layer && annotating) {
-      try {
-        sizeAnnotationLayer(layer);
-        drawAnnotationLayer(layer);
-      } catch (e) { /* ignore */ }
-    }
-  }
 }
 
 function applyImageZoom() {
@@ -4130,603 +4089,10 @@ function updatePinchZoom(touches) {
   body.scrollTop = Math.max(0, Math.min(body.scrollHeight - body.clientHeight, top));
 }
 
-function updateAnnotateButton(song) {
-  const btn = $('#annotateBtn');
-  const restore = $('#restorePdfBtn');
+function updatePageJumpButton(song) {
   const jump = $('#pageJumpBtn');
   const can = Boolean(song && song.type === 'pdf' && !song.missing);
-  if (btn) {
-    btn.hidden = !can;
-    btn.classList.toggle('on', Boolean(can && annotating));
-    btn.title = can && annotating
-      ? 'Sair do modo de anotação'
-      : 'Anotar no PDF com a caneta ou o dedo';
-  }
-  if (restore) restore.hidden = !can;
   if (jump) jump.hidden = !can;
-}
-
-function stopAnnotating() {
-  if (!annotating && !$('#annotationBar').hidden) {
-    $('#annotationBar').hidden = true;
-  }
-  if (!annotating) {
-    document.body.classList.remove('is-annotating');
-    document.body.classList.remove('annotation-panning');
-    document.body.classList.remove('is-erasing');
-    return;
-  }
-  annotating = false;
-  annotationBusy = false;
-  activeAnnotation = null;
-  annotationTool = 'pen';
-  document.body.classList.remove('is-annotating');
-  document.body.classList.remove('annotation-panning');
-  document.body.classList.remove('is-erasing');
-  const bar = $('#annotationBar');
-  if (bar) bar.hidden = true;
-  const eraser = $('#annotEraserBtn');
-  if (eraser) eraser.classList.remove('on');
-  const btn = $('#annotateBtn');
-  if (btn) btn.classList.remove('on');
-  for (const page of pageElements) {
-    const layer = page.querySelector('.annotation-layer');
-    if (layer) layer.remove();
-  }
-}
-
-function setAnnotationTool(tool) {
-  annotationTool = tool === 'erase' ? 'erase' : 'pen';
-  document.body.classList.toggle('is-erasing', annotationTool === 'erase');
-  const eraser = $('#annotEraserBtn');
-  if (eraser) eraser.classList.toggle('on', annotationTool === 'erase');
-}
-
-function startAnnotating() {
-  if (annotating) {
-    if (annotationHistory.length && !confirm('Descartar as anotações que ainda não foram salvas?')) return;
-    stopAnnotating();
-    return;
-  }
-  const song = currentSong();
-  if (!song || song.type !== 'pdf' || song.missing) {
-    toast('Anotação disponível apenas para PDFs abertos.');
-    return;
-  }
-  if (!currentDoc || !pageElements.length) {
-    toast('Aguarde a cifra carregar para anotar.');
-    return;
-  }
-  stopAnnotating();
-  annotating = true;
-  annotationPan = false;
-  annotationHistory = [];
-  annotations = new Map();
-  activeAnnotation = null;
-  setAnnotationTool('pen');
-  document.body.classList.add('is-annotating');
-  document.body.classList.remove('annotation-panning');
-  const bar = $('#annotationBar');
-  if (bar) bar.hidden = false;
-  const pan = $('#annotPanBtn');
-  if (pan) pan.classList.remove('on');
-  updateAnnotateButton(song);
-  for (const page of pageElements) {
-    ensureAnnotationLayer(page);
-  }
-  toast('Modo de anotação. Escreva com o dedo ou a caneta. Toque em “Salvar no PDF” para gravar.');
-}
-
-function sizeAnnotationLayer(layer) {
-  const page = layer.closest('.pdf-page');
-  if (!page) return;
-  const rect = page.getBoundingClientRect();
-  if (rect.width < 8 || rect.height < 8) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const scale = Math.min(dpr, 2800 / Math.max(rect.width, rect.height));
-  const w = Math.max(1, Math.round(rect.width * scale));
-  const h = Math.max(1, Math.round(rect.height * scale));
-  if (layer.width !== w || layer.height !== h) {
-    layer.width = w;
-    layer.height = h;
-  }
-}
-
-function getAnnotationLayerCtx(layer) {
-  return layer.getContext('2d');
-}
-
-function pointPressureValue(point) {
-  const value = Number(point && point.p);
-  return Number.isFinite(value) && value > 0 ? Math.min(1, value) : 0.5;
-}
-
-function drawAnnotationSegment(ctx, canvas, stroke, fromIndex, toIndex) {
-  if (!ctx || !canvas || !stroke || !stroke.points || stroke.points.length < 2) return;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = stroke.color;
-  ctx.fillStyle = stroke.color;
-  const baseWidth = Math.max(1, (stroke.width || 0.002) * canvas.width);
-  const start = Math.max(1, fromIndex);
-  const end = Math.min(toIndex, stroke.points.length - 1);
-  for (let index = start; index <= end; index++) {
-    const from = stroke.points[index - 1];
-    const to = stroke.points[index];
-    const pressure = (pointPressureValue(from) + pointPressureValue(to)) / 2;
-    ctx.lineWidth = Math.max(0.9, baseWidth * (0.55 + pressure * 0.9));
-    ctx.beginPath();
-    ctx.moveTo(from.x * canvas.width, from.y * canvas.height);
-    ctx.lineTo(to.x * canvas.width, to.y * canvas.height);
-    ctx.stroke();
-  }
-}
-
-function drawAnnotationStrokes(ctx, canvas, strokes) {
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  for (const stroke of strokes || []) {
-    if (!stroke || !stroke.points || !stroke.points.length) continue;
-    if (stroke.points.length === 1) {
-      const point = stroke.points[0];
-      const baseWidth = Math.max(1, (stroke.width || 0.002) * canvas.width);
-      const radius = Math.max(0.8, (baseWidth * (0.55 + pointPressureValue(point) * 0.9)) / 2);
-      ctx.strokeStyle = stroke.color;
-      ctx.fillStyle = stroke.color;
-      ctx.beginPath();
-      ctx.arc(point.x * canvas.width, point.y * canvas.height, radius, 0, Math.PI * 2);
-      ctx.fill();
-      continue;
-    }
-    drawAnnotationSegment(ctx, canvas, stroke, 1, stroke.points.length - 1);
-  }
-}
-
-function drawAnnotationLayer(layer) {
-  if (!layer) return;
-  const page = layer.closest('.pdf-page');
-  if (!page) return;
-  const pageNumber = Number(page.dataset.page);
-  const strokes = annotations.get(pageNumber) || [];
-  const ctx = getAnnotationLayerCtx(layer);
-  drawAnnotationStrokes(ctx, layer, strokes);
-}
-
-function ensureAnnotationLayer(page) {
-  if (!annotating) return null;
-  let layer = page.querySelector('.annotation-layer');
-  if (!layer) {
-    layer = document.createElement('canvas');
-    layer.className = 'annotation-layer';
-    layer.setAttribute('aria-label', 'Camada de anotação');
-    layer.addEventListener('pointerdown', onAnnotationPointerDown);
-    layer.addEventListener('contextmenu', (event) => {
-      if (annotating) event.preventDefault();
-    });
-    page.appendChild(layer);
-  }
-  page.appendChild(layer);
-  sizeAnnotationLayer(layer);
-  drawAnnotationLayer(layer);
-  return layer;
-}
-
-function redrawAllAnnotations() {
-  for (const page of pageElements) {
-    const layer = page.querySelector('.annotation-layer');
-    if (layer) {
-      sizeAnnotationLayer(layer);
-      drawAnnotationLayer(layer);
-    }
-  }
-}
-
-function undoAnnotation() {
-  const entry = annotationHistory.pop();
-  if (!entry) return;
-
-  if (entry.type === 'erase') {
-    for (const item of entry.removed || []) {
-      if (!annotations.has(item.pageNumber)) annotations.set(item.pageNumber, []);
-      const strokes = annotations.get(item.pageNumber);
-      const index = Math.min(Math.max(0, item.index), strokes.length);
-      strokes.splice(index, 0, item.stroke);
-    }
-    redrawAllAnnotations();
-    return;
-  }
-
-  const strokes = annotations.get(entry.pageNumber);
-  if (!strokes) return;
-  const idx = strokes.lastIndexOf(entry.stroke);
-  if (idx >= 0) strokes.splice(idx, 1);
-  if (!strokes.length) annotations.delete(entry.pageNumber);
-  const page = document.querySelector('.pdf-page[data-page="' + entry.pageNumber + '"]');
-  const layer = page && page.querySelector('.annotation-layer');
-  if (layer) {
-    sizeAnnotationLayer(layer);
-    drawAnnotationLayer(layer);
-  }
-}
-
-function clearAnnotations() {
-  if (!annotations.size) return;
-  if (!confirm('Limpar todas as anotações desta sessão?')) return;
-  annotations.clear();
-  annotationHistory = [];
-  activeAnnotation = null;
-  redrawAllAnnotations();
-}
-
-function toggleAnnotationPan() {
-  annotationPan = !annotationPan;
-  document.body.classList.toggle('annotation-panning', annotationPan);
-  const pan = $('#annotPanBtn');
-  if (pan) pan.classList.toggle('on', annotationPan);
-}
-
-function isEraserPointer(event) {
-  const buttons = Number(event.buttons) || 0;
-  if (event.button === 5 || (buttons & 32) === 32) return true;
-  // Alguns S Pens entregam o botão lateral como botão direito (2).
-  return event.pointerType === 'pen' && (event.button === 2 || (buttons & 2) === 2);
-}
-
-function pointSegmentDistance(px, py, x1, y1, x2, y2) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  if (!dx && !dy) return Math.hypot(px - x1, py - y1);
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)));
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-}
-
-function strokeNearPoint(stroke, rect, px, py, radius) {
-  const points = stroke && stroke.points ? stroke.points : [];
-  if (!points.length) return false;
-  const toPx = (point) => ({ x: point.x * rect.width, y: point.y * rect.height });
-  if (points.length === 1) {
-    const p = toPx(points[0]);
-    return Math.hypot(px - p.x, py - p.y) <= radius;
-  }
-  for (let index = 1; index < points.length; index++) {
-    const a = toPx(points[index - 1]);
-    const b = toPx(points[index]);
-    if (pointSegmentDistance(px, py, a.x, a.y, b.x, b.y) <= radius) return true;
-  }
-  return false;
-}
-
-function eraseAtPoint(layer, pageNumber, clientX, clientY, radius) {
-  const strokes = annotations.get(pageNumber);
-  if (!strokes || !strokes.length) return;
-  const rect = layer.getBoundingClientRect();
-  const px = clientX - rect.left;
-  const py = clientY - rect.top;
-  const removed = [];
-  for (let index = strokes.length - 1; index >= 0; index--) {
-    if (strokeNearPoint(strokes[index], rect, px, py, radius)) {
-      removed.push({ pageNumber, stroke: strokes[index], index });
-      strokes.splice(index, 1);
-    }
-  }
-  if (!removed.length) return;
-  removed.sort((a, b) => a.index - b.index);
-  annotationHistory.push({ type: 'erase', removed });
-  if (!strokes.length) annotations.delete(pageNumber);
-  sizeAnnotationLayer(layer);
-  drawAnnotationLayer(layer);
-}
-
-function onAnnotationPointerDown(event) {
-  if (!annotating || annotationPan || annotationBusy) return;
-  const erasing = annotationTool === 'erase' || isEraserPointer(event);
-  if (!erasing && event.button !== undefined && event.button !== 0 && event.button !== -1) return;
-  const layer = event.currentTarget;
-  const page = layer.closest('.pdf-page');
-  if (!page) return;
-  const pageNumber = Number(page.dataset.page);
-  event.preventDefault();
-  const rect = layer.getBoundingClientRect();
-
-  if (erasing) {
-    activeAnnotation = {
-      tool: 'erase',
-      pageNumber,
-      layer,
-      pointerId: event.pointerId,
-      radius: event.pointerType === 'pen' ? 18 : 14
-    };
-    try { layer.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
-    eraseAtPoint(layer, pageNumber, event.clientX, event.clientY, activeAnnotation.radius);
-    return;
-  }
-
-  const x = (event.clientX - rect.left) / Math.max(1, rect.width);
-  const y = (event.clientY - rect.top) / Math.max(1, rect.height);
-  const stroke = {
-    color: annotationColor,
-    width: Math.max(0.001, annotationWidth / Math.max(1, rect.width)),
-    points: [{ x, y, p: pointPressureValue(event) }]
-  };
-  if (!annotations.has(pageNumber)) annotations.set(pageNumber, []);
-  annotations.get(pageNumber).push(stroke);
-  annotationHistory.push({ type: 'draw', pageNumber, stroke });
-  activeAnnotation = { tool: 'pen', pageNumber, stroke, layer, pointerId: event.pointerId };
-  try { layer.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
-  sizeAnnotationLayer(layer);
-  drawAnnotationLayer(layer);
-}
-
-function onAnnotationPointerMove(event) {
-  if (!activeAnnotation || !annotating || annotationPan) return;
-  if (event.pointerId !== activeAnnotation.pointerId) return;
-  event.preventDefault();
-  if (activeAnnotation.tool === 'erase') {
-    eraseAtPoint(
-      activeAnnotation.layer,
-      activeAnnotation.pageNumber,
-      event.clientX,
-      event.clientY,
-      activeAnnotation.radius || 14
-    );
-    return;
-  }
-  const layer = activeAnnotation.layer;
-  const rect = layer.getBoundingClientRect();
-  const samples = typeof event.getCoalescedEvents === 'function'
-    ? (event.getCoalescedEvents() || [])
-    : [];
-  const points = samples.length ? samples : [event];
-  const stroke = activeAnnotation.stroke;
-  const startIndex = stroke.points.length;
-  for (const sample of points) {
-    if (sample.pointerId !== undefined && sample.pointerId !== activeAnnotation.pointerId) continue;
-    if (!Number.isFinite(sample.clientX) || !Number.isFinite(sample.clientY)) continue;
-    const x = (sample.clientX - rect.left) / Math.max(1, rect.width);
-    const y = (sample.clientY - rect.top) / Math.max(1, rect.height);
-    const last = stroke.points[stroke.points.length - 1];
-    if (last) {
-      const dx = (x - last.x) * rect.width;
-      const dy = (y - last.y) * rect.height;
-      if (dx * dx + dy * dy < 0.36) continue;
-    }
-    stroke.points.push({ x, y, p: pointPressureValue(sample) });
-  }
-  if (stroke.points.length > startIndex) {
-    // Desenha só o trecho novo: evita redesenhar todos os traços a cada
-    // evento do S Pen e deixa a escrita bem mais responsiva.
-    const ctx = getAnnotationLayerCtx(layer);
-    drawAnnotationSegment(ctx, layer, stroke, startIndex - 1, stroke.points.length - 1);
-  }
-}
-
-function onAnnotationPointerUp(event) {
-  if (!activeAnnotation || event.pointerId !== activeAnnotation.pointerId) return;
-  const layer = activeAnnotation.layer;
-  try { layer.releasePointerCapture(event.pointerId); } catch (e) { /* ignore */ }
-  if (layer && activeAnnotation.tool !== 'erase') drawAnnotationLayer(layer);
-  activeAnnotation = null;
-}
-
-async function renderAnnotationPng(strokes, width, height) {
-  const scale = Math.min(2, Math.max(1, 2800 / Math.max(width, height)));
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width * scale));
-  canvas.height = Math.max(1, Math.round(height * scale));
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('canvas');
-  drawAnnotationStrokes(ctx, canvas, strokes);
-  const blob = await new Promise((resolve, reject) => {
-    try { canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('png'))), 'image/png'); }
-    catch (e) { reject(e); }
-  });
-  return new Uint8Array(await blob.arrayBuffer());
-}
-
-async function persistUpdatedBlob(song, blob) {
-  const path = song.folderPath || (song.storage === 'folder' ? song.file : null);
-  if (path) {
-    if (!dirHandle) throw new Error('Pasta não conectada.');
-    const ok = await ensureFolderPermission();
-    if (!ok) throw new Error('Sem permissão de escrita na pasta.');
-    await writeFileByPath(path, blob);
-    song.storage = 'folder';
-    song.folderPath = path;
-    song.size = blob.size;
-    song.missing = false;
-    song.updatedAt = Date.now();
-    await saveMeta(song);
-    invalidatePreloadedSong(song.id, blob);
-    scheduleBackup();
-    return 'folder';
-  }
-  song.storage = 'internal';
-  song.folderPath = undefined;
-  song.size = blob.size;
-  song.updatedAt = Date.now();
-  await saveSongRecord(song, blob, song.text || '');
-  invalidatePreloadedSong(song.id, blob);
-  return 'internal';
-}
-
-async function saveAnnotations() {
-  const song = currentSong();
-  if (!song || song.type !== 'pdf') return;
-  if (annotationBusy) return;
-  const pagesWithStrokes = [];
-  for (const [pageNumber, strokes] of annotations.entries()) {
-    if (strokes && strokes.length) pagesWithStrokes.push([pageNumber, strokes]);
-  }
-  if (!pagesWithStrokes.length) {
-    toast('Desenhe algo antes de salvar.');
-    return;
-  }
-  if (!window.PDFLib) {
-    toast('Biblioteca PDF não carregada.', 'error');
-    return;
-  }
-  annotationBusy = true;
-  setProgress(0.05, 'Aplicando anotações no PDF...');
-  try {
-    if (!currentBlob) {
-      currentBlob = await loadFile(song);
-      if (!currentBlob) throw new Error('Arquivo não encontrado');
-    }
-    // Guarda uma cópia limpa antes da primeira anotação feita por esta versão.
-    // Assim o usuário pode restaurar o PDF e remover todas as anotações salvas.
-    if (!song.annotationsFlattened) {
-      try {
-        await ensureOriginalBackup(song, currentBlob);
-      } catch (err) {
-        console.warn('Não foi possível guardar a cópia original do PDF.', err);
-      }
-    }
-    const source = await currentBlob.arrayBuffer();
-    const pdfDoc = await window.PDFLib.PDFDocument.load(source);
-    const pages = pdfDoc.getPages();
-    for (let i = 0; i < pagesWithStrokes.length; i++) {
-      const [pageNumber, strokes] = pagesWithStrokes[i];
-      const page = pages[pageNumber - 1];
-      if (!page) continue;
-      const frac = 0.05 + (i / Math.max(1, pagesWithStrokes.length)) * 0.5;
-      setProgress(frac, 'Gerando anotação ' + (i + 1) + '/' + pagesWithStrokes.length + '…');
-      // A página pode estar rotacionada no PDF; o desenho foi feito na
-      // orientação exibida, então gira a imagem ao contrário ao gravar.
-      const rotation = ((Number(page.getRotation().angle) || 0) % 360 + 360) % 360;
-      const box = typeof page.getCropBox === 'function' ? page.getCropBox() : page.getMediaBox();
-      const rotated = rotation === 90 || rotation === 270;
-      const drawWidth = rotated ? box.height : box.width;
-      const drawHeight = rotated ? box.width : box.height;
-      const pngBytes = await renderAnnotationPng(strokes, drawWidth, drawHeight);
-      const png = await pdfDoc.embedPng(pngBytes);
-      const draw = { width: drawWidth, height: drawHeight };
-      if (rotation === 90) {
-        draw.x = box.x + box.width;
-        draw.y = box.y;
-        draw.rotate = window.PDFLib.degrees(90);
-      } else if (rotation === 180) {
-        draw.x = box.x + box.width;
-        draw.y = box.y + box.height;
-        draw.rotate = window.PDFLib.degrees(180);
-      } else if (rotation === 270) {
-        draw.x = box.x;
-        draw.y = box.y + box.height;
-        draw.rotate = window.PDFLib.degrees(270);
-      } else {
-        draw.x = box.x;
-        draw.y = box.y;
-      }
-      page.drawImage(png, draw);
-    }
-    setProgress(0.65, 'Gravando no arquivo original...');
-    const out = await pdfDoc.save();
-    const blob = new Blob([out], { type: 'application/pdf' });
-    song.annotationsFlattened = true;
-    await persistUpdatedBlob(song, blob);
-    currentBlob = blob;
-    currentBlobSongId = song.id;
-    annotations.clear();
-    annotationHistory = [];
-    activeAnnotation = null;
-    stopAnnotating();
-    if (viewerOpen && currentSong() && currentSong().id === song.id) {
-      await showSong();
-    }
-    setProgress(null);
-    toast('Anotações salvas no arquivo original.');
-  } catch (err) {
-    console.error('Falha ao salvar anotações', err);
-    setProgress(null);
-    toast('Não foi possível salvar as anotações.', 'error');
-  } finally {
-    annotationBusy = false;
-  }
-}
-
-async function restoreCurrentOriginal() {
-  const song = currentSong();
-  if (!song || song.type !== 'pdf') return;
-  if (annotationBusy) return;
-
-  let blob = null;
-  try {
-    blob = await originalBlobForSong(song);
-  } catch (err) {
-    console.warn('Não foi possível ler a cópia original.', err);
-  }
-  if (!blob) {
-    toast('Nenhuma cópia original guardada. Anotações salvas antes desta versão não podem ser removidas.', 'error');
-    return;
-  }
-  if (!confirm('Restaurar o PDF original e apagar as anotações salvas?\n\n' +
-    'O arquivo atual será substituído pela cópia guardada antes da primeira anotação feita pelo app. ' +
-    'Alterações feitas depois em outros aplicativos serão perdidas.')) return;
-
-  try {
-    if (annotating) stopAnnotating();
-    annotations = new Map();
-    annotationHistory = [];
-    activeAnnotation = null;
-    song.annotationsFlattened = false;
-    await persistUpdatedBlob(song, blob);
-    currentBlob = blob;
-    currentBlobSongId = song.id;
-    await showSong();
-    toast('PDF original restaurado. Anotações removidas.');
-  } catch (err) {
-    console.error('Falha ao restaurar o PDF original', err);
-    toast('Não foi possível restaurar o PDF original.', 'error');
-  }
-}
-
-function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.rel = 'noopener';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
-}
-
-async function fileRecordForCurrent() {
-  const song = currentSong();
-  if (!song) return null;
-  if (currentBlob && currentBlobSongId === song.id) {
-    return { song, blob: currentBlob };
-  }
-  try {
-    const blob = await resolveBlob(song);
-    if (!blob) {
-      toast('Arquivo não encontrado.', 'error');
-      return null;
-    }
-    currentBlob = blob;
-    currentBlobSongId = song.id;
-    return { song, blob };
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível ler o arquivo.', 'error');
-    return null;
-  }
-}
-
-async function copyCurrentPath() {
-  const song = currentSong();
-  if (!song) return;
-  const folderName = dirHandle ? dirHandle.name : (pendingDirHandle ? pendingDirHandle.name : '');
-  const text = song.folderPath
-    ? [folderName, song.folderPath].filter(Boolean).join('/')
-    : song.file || '';
-  try {
-    await navigator.clipboard.writeText(text);
-    toast('Caminho copiado: ' + text);
-  } catch (err) {
-    window.prompt('Copie o caminho do arquivo:', text);
-  }
 }
 
 function openLocateModal() {
@@ -5130,7 +4496,7 @@ function bindEvents() {
       pinchState = null;
       return;
     }
-    if (event.touches.length === 2 && !annotating) {
+    if (event.touches.length === 2) {
       const rect = viewerBody.getBoundingClientRect();
       const center = touchCenter(event.touches);
       pinchState = {
@@ -5144,7 +4510,7 @@ function bindEvents() {
       swipeState = null;
       return;
     }
-    if (event.touches.length !== 1 || annotating) {
+    if (event.touches.length !== 1) {
       swipeState = null;
       return;
     }
@@ -5178,7 +4544,7 @@ function bindEvents() {
     }
     const start = swipeState;
     swipeState = null;
-    if (!start || !viewerOpen || annotating) return;
+    if (!start || !viewerOpen) return;
     if (!event.changedTouches || event.changedTouches.length !== 1) return;
     const touch = event.changedTouches[0];
     const dx = touch.clientX - start.x;
@@ -5215,8 +4581,6 @@ function bindEvents() {
   $('#shareBtn').addEventListener('click', shareCurrent);
   const locateBtn = $('#locateBtn');
   if (locateBtn) locateBtn.addEventListener('click', openLocateModal);
-  const restorePdfBtn = $('#restorePdfBtn');
-  if (restorePdfBtn) restorePdfBtn.addEventListener('click', restoreCurrentOriginal);
 
   const viewerMoreBtn = $('#viewerMoreBtn');
   const viewerMenu = $('#viewerMenu');
@@ -5309,42 +4673,6 @@ function bindEvents() {
     if (viewerOpen) refreshZoom();
   });
 
-  window.addEventListener('pointermove', onAnnotationPointerMove);
-  window.addEventListener('pointerup', onAnnotationPointerUp);
-  window.addEventListener('pointercancel', onAnnotationPointerUp);
-
-  const annotateBtn = $('#annotateBtn');
-  if (annotateBtn) annotateBtn.addEventListener('click', startAnnotating);
-
-  const annotBar = $('#annotationBar');
-  if (annotBar) {
-    annotBar.addEventListener('click', (event) => {
-      const color = event.target.closest('[data-annot-color]');
-      if (color) {
-        annotBar.querySelectorAll('[data-annot-color]').forEach((btn) => btn.classList.toggle('on', btn === color));
-        annotationColor = color.dataset.annotColor;
-        setAnnotationTool('pen');
-        return;
-      }
-      const act = event.target.closest('[data-annot-act]');
-      if (!act) return;
-      const action = act.dataset.annotAct;
-      if (action === 'undo') undoAnnotation();
-      else if (action === 'eraser') setAnnotationTool(annotationTool === 'erase' ? 'pen' : 'erase');
-      else if (action === 'clear') clearAnnotations();
-      else if (action === 'pan') toggleAnnotationPan();
-      else if (action === 'cancel') {
-        if (annotationHistory.length && !confirm('Descartar as anotações não salvas?')) return;
-        stopAnnotating();
-      } else if (action === 'save') saveAnnotations();
-    });
-    const size = $('#annotSize');
-    if (size) {
-      size.addEventListener('input', () => {
-        annotationWidth = Number(size.value) || 3;
-      });
-    }
-  }
 
   window.addEventListener('dragover', (event) => event.preventDefault());
   window.addEventListener('drop', (event) => {
