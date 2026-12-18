@@ -1,0 +1,185 @@
+import json
+import os
+import shutil
+import socket
+import tempfile
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from selenium import webdriver
+from selenium.webdriver.firefox.options import Options
+from selenium.webdriver.firefox.service import Service
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class BrowserApp:
+    def __init__(self):
+        self.page = None
+        self._driver = None
+        self._server = None
+        self._thread = None
+        self._tmp = None
+        self.port = None
+        self.root = ROOT
+
+    def start(self):
+        self._tmp = Path(tempfile.mkdtemp(prefix="cifras-test-"))
+        for name in os.listdir(ROOT):
+            if name == "tests" or name.startswith('.superpowers'):
+                continue
+            src = ROOT / name
+            dst = self._tmp / name
+            try:
+                if src.is_dir():
+                    shutil.copytree(src, dst)
+                else:
+                    shutil.copy2(src, dst)
+            except Exception:
+                pass
+        handler = partial(SimpleHTTPRequestHandler, directory=str(self._tmp))
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = self._server.server_port
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+        options = Options()
+        options.add_argument("-headless")
+        options.set_preference("dom.dialog_element.enabled", True)
+        options.set_preference("dom.webnotifications.enabled", False)
+        service = Service(executable_path="/snap/bin/geckodriver")
+        self._driver = webdriver.Firefox(options=options, service=service)
+        self._driver.set_window_size(1280, 900)
+        self.page = self._driver
+        self.open()
+
+    @property
+    def origin(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def open(self, path="/index.html"):
+        self.page.get(self.origin + path)
+        self.page.execute_script("return document.readyState")
+
+    def stop(self):
+        try:
+            if self._driver:
+                self._driver.quit()
+        finally:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+            if self._tmp and self._tmp.exists():
+                shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def mock_folder(self, files=(), folders=()):
+        # files: list of (path, bytes_content, mime)
+        manifest = []
+        for path, content, mime in files:
+            data = list(content if isinstance(content, (bytes, bytearray)) else content.encode("utf-8"))
+            manifest.append({"path": path, "bytes": data, "mime": mime})
+        payload = {"files": manifest, "folders": list(folders)}
+        html = (ROOT / "index.html").read_text()
+        mock = """
+<script>
+(() => {
+  const payload = %s;
+  function normPath(p){ return String(p||'').replace(/\\\\/g,'/').replace(/^\\/+|\\/+$/g,''); }
+  const files = new Map();
+  const dirs = new Set(['']);
+  for (const f of payload.folders || []) dirs.add(normPath(f));
+  for (const f of payload.files || []) {
+    const path = normPath(f.path);
+    files.set(path, { bytes: new Uint8Array(f.bytes), mime: f.mime || 'application/octet-stream' });
+    const parts = path.split('/');
+    let cur = '';
+    for (let i=0;i<parts.length-1;i++){ cur = cur ? cur + '/' + parts[i] : parts[i]; dirs.add(cur); }
+  }
+  function makeFileHandle(path){
+    const entry = () => files.get(normPath(path));
+    return {
+      kind: 'file', name: normPath(path).split('/').pop(),
+      async getFile(){
+        const e = entry(); if(!e) throw Object.assign(new Error('NotFound'), {name:'NotFoundError'});
+        return new File([e.bytes], this.name, { type: e.mime, lastModified: Date.now() });
+      },
+      async createWritable(){
+        return {
+          async write(data){
+            let bytes;
+            if (data instanceof Blob) bytes = new Uint8Array(await data.arrayBuffer());
+            else if (data instanceof Uint8Array) bytes = data;
+            else if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+            else if (typeof data === 'string') bytes = new TextEncoder().encode(data);
+            else if (data && data.type === 'write' && data.data != null) {
+              const d=data.data;
+              bytes = d instanceof Blob ? new Uint8Array(await d.arrayBuffer()) : (d instanceof Uint8Array ? d : new Uint8Array(await new Response(d).arrayBuffer()));
+            } else bytes = new Uint8Array(await new Response(data).arrayBuffer());
+            const e = entry() || { mime: 'application/octet-stream' };
+            files.set(normPath(path), { bytes, mime: e.mime });
+          },
+          async close(){}
+        };
+      },
+      async queryPermission(){ return 'granted'; },
+      async requestPermission(){ return 'granted'; },
+      async isSameEntry(other){ return other && other.__path === normPath(path); },
+      __path: normPath(path)
+    };
+  }
+  function makeDirHandle(path=''){
+    path = normPath(path);
+    return {
+      kind: 'directory', name: path ? path.split('/').pop() : 'Cifras',
+      async *values(){
+        const prefix = path ? path + '/' : '';
+        const seen = new Set();
+        for (const dir of dirs) {
+          if (dir === path) continue;
+          if (!dir.startsWith(prefix)) continue;
+          const rest = dir.slice(prefix.length);
+          if (!rest || rest.includes('/')) continue;
+          if (seen.has('d:'+rest)) continue; seen.add('d:'+rest);
+          yield makeDirHandle(dir);
+        }
+        for (const f of files.keys()) {
+          if (!f.startsWith(prefix)) continue;
+          const rest = f.slice(prefix.length);
+          if (!rest || rest.includes('/')) continue;
+          if (seen.has('f:'+rest)) continue; seen.add('f:'+rest);
+          yield makeFileHandle(f);
+        }
+      },
+      async getDirectoryHandle(name, opts){
+        const child = normPath(path ? path + '/' + name : name);
+        if (!dirs.has(child)) {
+          if (opts && opts.create) dirs.add(child); else throw Object.assign(new Error('NotFound'), {name:'NotFoundError'});
+        }
+        return makeDirHandle(child);
+      },
+      async getFileHandle(name, opts){
+        const child = normPath(path ? path + '/' + name : name);
+        if (!files.has(child)) {
+          if (opts && opts.create) files.set(child, { bytes: new Uint8Array(), mime: 'application/octet-stream' });
+          else throw Object.assign(new Error('NotFound'), {name:'NotFoundError'});
+        }
+        return makeFileHandle(child);
+      },
+      async queryPermission(){ return 'granted'; },
+      async requestPermission(){ return 'granted'; },
+      async isSameEntry(other){ return other && other.__path === path; },
+      __path: path
+    };
+  }
+  window.__testFiles = files;
+  window.showDirectoryPicker = async () => makeDirHandle('');
+})();
+</script>
+""" % (json.dumps(payload),)
+        html = html.replace('<script src="./app.js"></script>', mock + '<script src="./app.js"></script>', 1)
+        (self._tmp / "index_mock.html").write_text(html)
+        self.open("/index_mock.html")
+        return self
