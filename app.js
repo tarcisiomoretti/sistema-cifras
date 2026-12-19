@@ -21,7 +21,6 @@ const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB por arquivo
 const MAX_CANVAS_PIXELS = 6_000_000;
 const MAX_IMAGE_PIXELS = 24_000_000; // limita a conversão de imagens para PNG
 const MAX_ZIP_BYTES = 100 * 1024 * 1024; // aviso antes de montar zip muito grande
-const FOLDER_INDEX_KEY = 'cifras-folder-index';
 const INDEX_FILENAME = '.cifras-indice.json';
 let searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
 let indexRefreshRunning = false;
@@ -598,7 +597,8 @@ async function restoreViewerSession(session) {
   if (!ordered.length) return false;
   queue = ordered;
   qi = Math.max(0, Math.min(ordered.length - 1, Number(session.viewer.qi) || 0));
-  queueSource = session.viewer.source === 'list' ? 'list' : 'library';
+  const src = session.viewer.source;
+  queueSource = (src === 'list' || src === 'folder' || src === 'search' || src === 'library') ? src : 'library';
   await openViewer({
     scrollTop: Number(session.viewer.scrollTop) || 0,
     scrollLeft: Number(session.viewer.scrollLeft) || 0
@@ -664,28 +664,9 @@ async function requestPersistence() {
 }
 
 /* ---------- índice da pasta ---------- */
-async function getFolderIndex() {
-  if (!db) return null;
-  try {
-    return await getOne('handles', FOLDER_INDEX_KEY);
-  } catch (err) {
-    return null;
-  }
-}
-
-async function saveFolderIndex(index) {
-  if (!db) return;
-  try {
-    await tx(['handles'], 'readwrite', (stores) => req(stores[0].put(index, FOLDER_INDEX_KEY)));
-  } catch (err) { /* ignore */ }
-}
-
-async function clearFolderIndex() {
-  if (!db) return;
-  try {
-    await tx(['handles'], 'readwrite', (stores) => req(stores[0].delete(FOLDER_INDEX_KEY)));
-  } catch (err) { /* ignore */ }
-}
+async function getFolderIndex() { return null; }
+async function saveFolderIndex() { return; }
+async function clearFolderIndex() { return; }
 
 function normalizeIndex(raw) {
   const entradas = (raw && typeof raw === 'object' && raw.entradas && typeof raw.entradas === 'object') ? raw.entradas : {};
@@ -1011,21 +992,17 @@ async function getOne(store, key) {
 async function putOne(store, value) {
   if (!db) {
     mem[store].set(value.id, value);
-    scheduleBackup();
     return;
   }
   await tx(store, 'readwrite', (stores) => req(stores[0].put(value)));
-  scheduleBackup();
 }
 
 async function deleteOne(store, key) {
   if (!db) {
     mem[store].delete(key);
-    scheduleBackup();
     return;
   }
   await tx(store, 'readwrite', (stores) => req(stores[0].delete(key)));
-  scheduleBackup();
 }
 
 function metaOf(song) {
@@ -1048,9 +1025,6 @@ let pendingDirHandle = null;   // pasta salva que ainda precisa de permissão
 let folderScanning = false;
 let folderIndexing = false;
 let backupTimer = 0;
-let backupRunning = false;
-let backupAgain = false;
-let restoreInProgress = false;
 const indexingIds = new Set();
 
 function scheduleBackup() {
@@ -1196,7 +1170,6 @@ function hiddenPaths() {
 function setHiddenPaths(list) {
   try {
     localStorage.setItem(HIDDEN_KEY, JSON.stringify(Array.from(new Set(list))));
-    scheduleBackup();
   } catch (err) { /* ignore */ }
 }
 
@@ -1223,91 +1196,19 @@ async function getFileByPath(path) {
   }
 }
 
-function originalPathForSong(song) {
-  if (!song || !song.folderPath) return null;
-  return ORIGINALS_DIR + '/' + song.folderPath;
-}
+function originalPathForSong() { return null; }
 
-async function originalBlobForSong(song) {
-  if (!song) return null;
-  const path = originalPathForSong(song);
-  if (path && dirHandle) {
-    const file = await getFileByPath(path);
-    if (file) return file;
-  }
-  try {
-    const record = await getOne('originals', song.id);
-    return record && record.blob ? record.blob : null;
-  } catch (err) {
-    return null;
-  }
-}
+async function originalBlobForSong() { return null; }
 
-async function ensureOriginalBackup(song, blob) {
-  if (!song || !blob) return false;
-  const path = originalPathForSong(song);
-  if (path && dirHandle) {
-    const existing = await getFileByPath(path);
-    if (existing) return true;
-    const ok = await ensureFolderPermission();
-    if (!ok) return false;
-    await writeFileByPath(path, blob);
-    return true;
-  }
+async function ensureOriginalBackup() { return null; }
 
-  try {
-    const existing = await getOne('originals', song.id);
-    if (existing && existing.blob) return true;
-    if (db) await putOne('originals', { id: song.id, blob });
-    else mem.originals.set(song.id, { id: song.id, blob });
-    return true;
-  } catch (err) {
-    console.warn('Não foi possível guardar o PDF original.', err);
-    return false;
-  }
-}
-
-async function removeOriginalPath(path) {
-  if (!path || !dirHandle) return;
-  try {
-    await removeFileByPath(path);
-  } catch (err) {
-    if (!err || err.name !== 'NotFoundError') {
-      console.warn('Não foi possível remover a cópia original.', err);
-    }
-  }
-}
+async function removeOriginalPath() { return null; }
 
 /* Remove a cópia limpa quando o PDF foi trocado por outro arquivo. */
-async function clearOriginalBackup(song, previousFolderPath) {
-  if (!song) return;
-  if (song.folderPath) await removeOriginalPath(originalPathForSong(song));
-  if (previousFolderPath && previousFolderPath !== song.folderPath) {
-    await removeOriginalPath(ORIGINALS_DIR + '/' + previousFolderPath);
-  }
-  try {
-    if (db) await tx('originals', 'readwrite', (stores) => req(stores[0].delete(song.id)));
-    else mem.originals.delete(song.id);
-  } catch (err) {
-    console.warn('Não foi possível remover o original interno.', err);
-  }
-}
+async function clearOriginalBackup() { return null; }
 
 /* Mantém a cópia limpa quando o arquivo só mudou de pasta/nome. */
-async function moveOriginalBackup(previousFolderPath, nextFolderPath) {
-  if (!dirHandle || !previousFolderPath || !nextFolderPath || previousFolderPath === nextFolderPath) return;
-  const oldPath = ORIGINALS_DIR + '/' + previousFolderPath;
-  const newPath = ORIGINALS_DIR + '/' + nextFolderPath;
-  try {
-    if (await getFileByPath(newPath)) return;
-    const file = await getFileByPath(oldPath);
-    if (!file) return;
-    await writeFileByPath(newPath, file);
-    await removeOriginalPath(oldPath);
-  } catch (err) {
-    console.warn('Não foi possível mover a cópia original.', err);
-  }
-}
+async function moveOriginalBackup() { return null; }
 
 /* Procura pelo nome/tamanho quando o caminho guardado no backup está velho. */
 async function findFolderFileByMeta(song) {
@@ -1337,9 +1238,10 @@ async function findFolderFileByMeta(song) {
 }
 
 /* Lê o arquivo da pasta mapeada; se não houver, usa o armazenamento interno. */
-async function loadFile(song) {
+async function loadFile(song, options = {}) {
   if (!song) return null;
-  if (preloadedFiles.has(song.id)) return preloadedFiles.get(song.id);
+  const fresh = !!options.fresh;
+  if (!fresh && preloadedFiles.has(song.id)) return preloadedFiles.get(song.id);
   const hadFolder = Boolean(dirHandle);
   if (song.folderPath && !dirHandle) {
     // Depois de reiniciar/reinstalar, o navegador pode deixar a pasta apenas
@@ -1375,8 +1277,8 @@ async function loadFile(song) {
   return record && record.blob ? record.blob : null;
 }
 
-async function resolveBlob(song) {
-  return loadFile(song);
+async function resolveBlob(song, options) {
+  return loadFile(song, options);
 }
 
 async function storeFile(song, blob, text) {
@@ -1392,7 +1294,6 @@ async function saveSongRecord(song, blob, text) {
     if (blob) mem.files.set(song.id, { id: song.id, blob });
     else mem.files.delete(song.id);
     mem.texts.set(song.id, { id: song.id, text: text || '' });
-    scheduleBackup();
     return;
   }
   await tx(['songs', 'files', 'texts'], 'readwrite', (stores) => {
@@ -1405,7 +1306,6 @@ async function saveSongRecord(song, blob, text) {
     else jobs.push(req(stores[1].delete(song.id)));
     return Promise.all(jobs);
   });
-  scheduleBackup();
 }
 
 async function saveMeta(song) {
@@ -1426,7 +1326,6 @@ async function deleteSongRecord(id) {
     mem.texts.delete(id);
     mem.originals.delete(id);
     for (const list of updatedLists) mem.lists.set(list.id, list);
-    scheduleBackup();
     return updatedLists;
   }
 
@@ -1441,7 +1340,6 @@ async function deleteSongRecord(id) {
     return Promise.all(ops);
   });
 
-  scheduleBackup();
   return updatedLists;
 }
 
@@ -1498,14 +1396,7 @@ async function scanLibraryFolder(options = {}) {
     return null;
   }
 
-  // Instalação nova (ou dados locais apagados): aproveita o banco que já está
-  // na pasta antes de a leitura automática sobrescrevê-lo.
-  if (!songs.length && !lists.length) {
-    const found = await detectFolderBackup();
-    if (found && found.backup) {
-      await importDbFromFolder({ file: found.file, skipConfirm: true, auto: true });
-    }
-  }
+  // Modelo novo: não restaurar cifras-backup.json automaticamente (índice oficial: .cifras-indice.json).
 
   folderScanning = true;
   const seenKeys = new Set();
@@ -1654,15 +1545,7 @@ async function scanLibraryFolder(options = {}) {
         byPath.delete(comparablePath(previousFolderPath));
       }
 
-      if (sizeChanged) {
-        // O arquivo foi trocado/alterado fora do app: a cópia limpa antiga
-        // deixou de corresponder ao PDF atual.
-        song.annotationsFlattened = false;
-        await clearOriginalBackup(song, previousFolderPath);
-      } else if (previousFolderPath && previousFolderPath !== relativePath) {
-        // O arquivo só mudou de lugar: leva a cópia limpa junto.
-        await moveOriginalBackup(previousFolderPath, relativePath);
-      }
+      // Arquivo alterado/movido fora do app: texto será reindexado em segundo plano.
 
       if (isNew) {
         added++;
@@ -1723,8 +1606,7 @@ async function scanLibraryFolder(options = {}) {
         song.missing = false;
         registerSong(song);
         if (prev && comparablePath(prev) !== entryPathKey) byPath.delete(comparablePath(prev));
-        if (sizeChanged && prev) { song.annotationsFlattened = false; await clearOriginalBackup(song, prev); }
-        else if (prev && prev !== entry.path) { await moveOriginalBackup(prev, entry.path); }
+        // metadados preservados; reindexação em segundo plano cuida do texto
         if (changed) { updated++; buildHay(song); await saveMeta(song); }
       }
     }
@@ -1763,7 +1645,6 @@ async function scanLibraryFolder(options = {}) {
     render();
     // Garante que a pasta tenha o backup do banco mesmo sem alterações
     // (por exemplo, na primeira vez que a pasta é escolhida).
-    scheduleBackup();
     const mapped = songs.filter((song) => song.folderPath).length;
     if (!options.silent) {
       const parts = [];
@@ -1855,7 +1736,6 @@ async function indexFolderTexts() {
 
 /* ---------- tela da pasta ---------- */
 const BACKUP_FILENAME = 'cifras-backup.json';
-const ORIGINALS_DIR = '.cifras-originais';
 
 async function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
@@ -1927,53 +1807,9 @@ async function readFileFromFolder(filename) {
   }
 }
 
-async function detectFolderBackup() {
-  const file = await readFileFromFolder(BACKUP_FILENAME);
-  if (!file) return null;
-  try {
-    const backup = JSON.parse(await file.text());
-    if (!backup || backup.app !== 'sistema-cifras') {
-      return { file, backup: null };
-    }
-    return { file, backup };
-  } catch (err) {
-    return { file, backup: null };
-  }
-}
+async function detectFolderBackup() { return null; }
 
-async function exportDbToFolder(options = {}) {
-  const silent = Boolean(options.silent);
-  if (!dirHandle) {
-    if (!silent) toast('Escolha a pasta primeiro.', 'error');
-    return false;
-  }
-  if (!silent) {
-    const ok = await ensureFolderPermission();
-    if (!ok) {
-      toast('Libere o acesso à pasta para salvar o backup.', 'error');
-      return false;
-    }
-  }
-
-  try {
-    if (!silent) setProgress(0.05, 'Montando backup do banco...');
-    const blob = await buildBackupBlob({ silent });
-    if (!silent) setProgress(0.6, 'Gravando na pasta...');
-    await writeFileToFolder(BACKUP_FILENAME, blob);
-    if (!silent) {
-      setProgress(null);
-      toast('Backup salvo na pasta: ' + BACKUP_FILENAME);
-    }
-    return true;
-  } catch (err) {
-    console.error('Falha ao salvar backup', err);
-    if (!silent) {
-      setProgress(null);
-      toast('Não foi possível salvar o backup na pasta.', 'error');
-    }
-    return false;
-  }
-}
+async function exportDbToFolder() { return null; }
 
 async function buildBackupBlob(options = {}) {
   const silent = Boolean(options.silent);
@@ -2042,122 +1878,7 @@ async function exportBackupFile() {
   }
 }
 
-async function importDbFromFolder(options = {}) {
-  const skipConfirm = Boolean(options.skipConfirm);
-  const auto = Boolean(options.auto);
-  let file = options.file || null;
-  if (!file) {
-    if (!dirHandle) {
-      toast('Escolha a pasta primeiro.', 'error');
-      return false;
-    }
-    const ok = await ensureFolderPermission();
-    if (!ok) {
-      toast('Libere o acesso à pasta para restaurar o backup.', 'error');
-      return false;
-    }
-    file = await readFileFromFolder(BACKUP_FILENAME);
-  }
-  if (!file) {
-    toast('Arquivo cifras-backup.json não encontrado nesta pasta.', 'error');
-    return false;
-  }
-
-  if (!skipConfirm && !confirm('Restaurar o banco a partir de ' + (options.file ? file.name : 'cifras-backup.json') + '?\n\nIsso irá sobrescrever metadados, listas, textos e arquivos importados neste aparelho. As cifras mapeadas da pasta permanecem.')) {
-    return false;
-  }
-
-  restoreInProgress = true;
-  clearTimeout(backupTimer);
-  backupTimer = 0;
-  try {
-    setProgress(0.05, 'Lendo backup...');
-    const text = await file.text();
-    const backup = JSON.parse(text);
-    if (!backup || backup.app !== 'sistema-cifras') {
-      toast('Backup inválido ou de outro app.', 'error');
-      setProgress(null);
-      return false;
-    }
-
-    setProgress(0.2, 'Restaurando metadados...');
-    if (!db) {
-      mem.songs.clear();
-      mem.lists.clear();
-      mem.texts.clear();
-      mem.files.clear();
-      mem.originals.clear();
-      (backup.songs || []).forEach((s) => mem.songs.set(s.id, s));
-      (backup.lists || []).forEach((l) => mem.lists.set(l.id, l));
-      (backup.texts || []).forEach((t) => mem.texts.set(t.id, t));
-    } else {
-      await tx(['songs', 'lists', 'texts', 'files', 'originals'], 'readwrite', (stores) => {
-        const jobs = [];
-        const [songsStore, listsStore, textsStore, filesStore, originalsStore] = stores;
-        jobs.push(req(songsStore.clear()));
-        jobs.push(req(listsStore.clear()));
-        jobs.push(req(textsStore.clear()));
-        jobs.push(req(filesStore.clear()));
-        jobs.push(req(originalsStore.clear()));
-        for (const s of backup.songs || []) jobs.push(req(songsStore.put(s)));
-        for (const l of backup.lists || []) jobs.push(req(listsStore.put(l)));
-        for (const t of backup.texts || []) jobs.push(req(textsStore.put(t)));
-        return Promise.all(jobs);
-      });
-    }
-    if (Array.isArray(backup.hidden)) setHiddenPaths(backup.hidden);
-
-    setProgress(0.5, 'Restaurando arquivos importados...');
-    const files = Array.isArray(backup.files) ? backup.files : [];
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i];
-      if (!f || !f.id || !f.data) continue;
-      setProgress(0.5 + (i / Math.max(1, files.length)) * 0.3, 'Restaurando arquivo ' + (i + 1) + '/' + files.length);
-      try {
-        const blob = base64ToBlob(f.data, f.type || 'application/octet-stream');
-        if (db) {
-          await putOne('files', { id: f.id, blob });
-        } else {
-          mem.files.set(f.id, { id: f.id, blob });
-        }
-      } catch (err) {
-        console.warn('Falha ao restaurar arquivo', f.id, err);
-      }
-    }
-
-    const originals = Array.isArray(backup.originals) ? backup.originals : [];
-    for (let i = 0; i < originals.length; i++) {
-      const o = originals[i];
-      if (!o || !o.id || !o.data) continue;
-      setProgress(0.8 + (i / Math.max(1, originals.length)) * 0.1, 'Restaurando original ' + (i + 1) + '/' + originals.length);
-      try {
-        const blob = base64ToBlob(o.data, o.type || 'application/pdf');
-        if (db) {
-          await putOne('originals', { id: o.id, blob });
-        } else {
-          mem.originals.set(o.id, { id: o.id, blob });
-        }
-      } catch (err) {
-        console.warn('Falha ao restaurar original', o.id, err);
-      }
-    }
-
-    setProgress(0.95, 'Recarregando...');
-    await loadAll();
-    render();
-    setProgress(null);
-    toast(auto ? 'Backup da pasta restaurado.' : 'Backup restaurado com sucesso.');
-    if (!auto) closeModal();
-    return true;
-  } catch (err) {
-    console.error('Falha ao restaurar backup', err);
-    setProgress(null);
-    toast('Não foi possível restaurar o backup.', 'error');
-    return false;
-  } finally {
-    restoreInProgress = false;
-  }
-}
+async function importDbFromFolder() { return null; }
 
 function openFolderModal() {
   const handle = dirHandle || pendingDirHandle;
@@ -2179,8 +1900,7 @@ function openFolderModal() {
     ${supported
       ? `<p class="export-info">
           Escolha a pasta do tablet onde já estão as cifras. O app lê PDF, DOCX, DOC e imagens
-          (PNG/JPG) direto da pasta. Ao importar, o arquivo é salvo nela; ao salvar anotações,
-          o PDF é atualizado no lugar. Ao adicionar ou remover arquivos, toque em <strong>Atualizar lista</strong>.
+          (PNG/JPG) direto da pasta. Ao importar, o arquivo pode ser salvo nela. Ao adicionar ou remover arquivos, toque em <strong>Atualizar lista</strong>.
         </p>
         <div class="modal-actions">
           <button class="primary grow" data-act="folder-pick">${name ? 'Trocar pasta' : 'Escolher pasta do tablet'}</button>
@@ -2188,7 +1908,6 @@ function openFolderModal() {
         </div>
         <div class="modal-actions">
           <button data-act="folder-scan" ${dirHandle ? '' : 'disabled'}>Atualizar lista</button>
-          <button data-act="folder-index" ${dirHandle ? '' : 'disabled'}>Preparar busca pelo texto</button>
         </div>`
       : `<p class="export-info export-warn">
           Este navegador não permite escolher uma pasta. Nesse caso, use
@@ -2198,8 +1917,7 @@ function openFolderModal() {
     <p class="export-title">Índice de busca nesta pasta</p>
     <p class="export-info">
       O app guarda metadados e o texto das cifras em <strong>${esc(INDEX_FILENAME)}</strong> na raiz da pasta.
-      Esse arquivo é atualizado em segundo plano quando a pasta é aberta. O app não grava mais
-      <strong>cifras-backup.json</strong>; se ele existir de versões antigas, ele não é apagado.
+      Esse arquivo é atualizado em segundo plano quando a pasta é aberta.
     </p>
     <p class="export-info" id="storageEstimate">Calculando espaço usado…</p>
     <p class="export-title">Outros arquivos</p>
@@ -2384,8 +2102,7 @@ async function importFiles(fileList, options = {}) {
           storage: existing.storage,
           source: existing.source,
           folderPath: existing.folderPath,
-          missing: existing.missing,
-          annotationsFlattened: existing.annotationsFlattened
+          missing: existing.missing
         } : null;
 
         let song;
@@ -2446,11 +2163,7 @@ async function importFiles(fileList, options = {}) {
         buildHay(song);
 
         if (existing) {
-          // O arquivo importado substituiu o anterior; qualquer anotação
-          // antiga e a cópia original guardada não valem mais para ele.
-          existing.annotationsFlattened = false;
           await saveMeta(existing);
-          await clearOriginalBackup(existing, before && before.folderPath);
         }
 
         if (existing) {
@@ -3053,7 +2766,7 @@ async function buildListZip(list, onProgress) {
       missing.push('(removida da biblioteca)');
       continue;
     }
-    const record = await resolveBlob(song);
+    const record = await resolveBlob(song, { fresh: true });
     if (!record) {
       missing.push(song.name);
       continue;
@@ -3144,7 +2857,7 @@ async function pdfBytesForSong(song, onProgress) {
   if (currentBlobSongId === song.id && currentBlob) {
     raw = await currentBlob.arrayBuffer();
   } else {
-    const record = await resolveBlob(song);
+    const record = await resolveBlob(song, { fresh: true });
     if (!record) return null;
     raw = await record.arrayBuffer();
   }
@@ -3196,7 +2909,7 @@ async function imageBlobToPng(blob) {
 }
 
 async function imageDataForSong(song) {
-  const blob = currentBlobSongId === song.id && currentBlob ? currentBlob : await resolveBlob(song);
+  const blob = await resolveBlob(song, { fresh: true });
   if (!blob) return null;
   const file = String(song.file || song.name || '').toLowerCase();
   const type = String(blob.type || '').toLowerCase();
@@ -3710,7 +3423,6 @@ async function deleteSong(song) {
     // Cifras mapeadas não são apagadas do tablet; ficam ocultas para não voltar na próxima leitura.
     if (mapped && song.folderPath) {
       hideFolderPath(song.folderPath);
-      await removeOriginalPath(originalPathForSong(song));
     }
     const updatedLists = await deleteSongRecord(song.id);
     songs = songs.filter((item) => item.id !== song.id);
@@ -3776,16 +3488,7 @@ async function deleteFolderFile(song) {
     } catch (err) {
       if (!err || err.name !== 'NotFoundError') throw err;
     }
-    const originalPath = originalPathForSong(song);
-    if (originalPath) {
-      try {
-        await removeFileByPath(originalPath);
-      } catch (err) {
-        if (!err || err.name !== 'NotFoundError') {
-          console.warn('Não foi possível apagar a cópia original.', err);
-        }
-      }
-    }
+
     setHiddenPaths(hiddenPaths().filter((path) => path !== song.folderPath));
     const updatedLists = await deleteSongRecord(song.id);
     songs = songs.filter((item) => item.id !== song.id);
@@ -4087,7 +3790,6 @@ async function showSong() {
     } else {
       body.innerHTML = '<div class="viewer-msg">O arquivo não foi encontrado neste aparelho.<br>Importe novamente.</div>';
     }
-    updateAnnotateButton(song);
     return;
   }
 
@@ -4095,7 +3797,6 @@ async function showSong() {
     song.missing = false;
     await saveMeta(song);
     render();
-    updateAnnotateButton(song);
   }
   currentBlob = blob;
   currentBlobSongId = song.id;
@@ -4145,7 +3846,6 @@ async function showSong() {
       body.innerHTML = '<div class="viewer-msg">Arquivos .doc antigos não abrem no navegador.<br>' +
         'Use “Mais opções → Baixar cópia” para editar no Word e salvar como .docx ou PDF.</div>';
     }
-    updateAnnotateButton(song);
     prunePreload();
 
     // Prepara a busca pelo texto aos poucos, sem atrasar a abertura.
@@ -4567,17 +4267,6 @@ function bindEvents() {
     importFiles(event.target.files);
     event.target.value = '';
   });
-
-  const backupInput = $('#backupInput');
-  if (backupInput) {
-    backupInput.addEventListener('change', async (event) => {
-      const file = event.target.files && event.target.files[0];
-      event.target.value = '';
-      if (!file) return;
-      closeModal();
-      await importDbFromFolder({ file });
-    });
-  }
 
   const folderInput = $('#folderInput');
   if (folderInput) {

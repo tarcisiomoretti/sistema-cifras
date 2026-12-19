@@ -1,6 +1,6 @@
 /* Service worker do Sistema de Cifras.
    Aumente CACHE_VERSION sempre que publicar uma versão nova. */
-const CACHE_VERSION = 'cifras-v22';
+const CACHE_VERSION = 'cifras-v23';
 const APP_SHELL = [
   './',
   './index.html',
