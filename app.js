@@ -25,7 +25,7 @@ const FOLDER_INDEX_KEY = 'cifras-folder-index';
 const INDEX_FILENAME = '.cifras-indice.json';
 let searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
 let indexRefreshRunning = false;
-const PRELOAD_RADIUS = 2; // músicas pré-carregadas para cada lado
+const PRELOAD_RADIUS = 1; // músicas vizinhas pré-carregadas para cada lado
 const PDF_OPTIONS = { isEvalSupported: false };
 
 /* ---------- estado ---------- */
@@ -69,6 +69,11 @@ function exposeState() {
   window.currentFolderPath = currentFolderPath;
   window.q = q;
   window.searchIndex = searchIndex;
+  window.__preload = {
+    pdfCount: () => preloadedPdfDocs.size,
+    filesCount: () => preloadedFiles.size,
+    hasPdf: (id) => preloadedPdfDocs.has(id),
+  };
 }
 
 let dragState = null;
@@ -3927,12 +3932,10 @@ function startPreloadQueue() {
     if (qi - offset >= 0) ids.push(queue[qi - offset]);
   }
   (async () => {
-    await new Promise((resolve) => setTimeout(resolve, 1200));
     for (const id of ids) {
       if (token !== preloadToken || !viewerOpen) return;
       await preloadSong(songById(id), token);
       if (token !== preloadToken || !viewerOpen) return;
-      await new Promise((resolve) => setTimeout(resolve, 150));
     }
   })();
 }
@@ -3947,7 +3950,7 @@ async function openViewer(options = {}) {
   viewer.setAttribute('aria-hidden', 'false');
   updateWakeLock();
   await showSong();
-  if (queueSource === 'list') startPreloadQueue();
+  startPreloadQueue();
   if (options.scrollTop || options.scrollLeft) {
     requestAnimationFrame(() => {
       const body = $('#viewerBody');
@@ -4102,7 +4105,7 @@ async function showSong() {
   }
   currentBlob = blob;
   currentBlobSongId = song.id;
-  if (queueSource === 'list') preloadedFiles.set(song.id, blob);
+  preloadedFiles.set(song.id, blob);
 
   try {
     if (song.type === 'pdf') {
@@ -4122,7 +4125,7 @@ async function showSong() {
           destroyPdfDoc(doc);
           return;
         }
-        if (queueSource === 'list') preloadedPdfDocs.set(song.id, doc);
+        preloadedPdfDocs.set(song.id, doc);
       }
       currentDoc = doc;
       currentDocSongId = song.id;
