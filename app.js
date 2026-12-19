@@ -569,6 +569,7 @@ function saveSession() {
     editingList,
     zoom,
     invert,
+    folderPath: currentFolderPath,
     viewer
   };
   try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch (err) { /* ignore */ }
@@ -1053,42 +1054,11 @@ let restoreInProgress = false;
 const indexingIds = new Set();
 
 function scheduleBackup() {
-  if (!dirHandle || restoreInProgress) return;
-  // Só grava sozinho se a permissão de escrita já estiver liberada.
   clearTimeout(backupTimer);
-  backupTimer = setTimeout(() => {
-    backupTimer = 0;
-    runAutoBackup();
-  }, 1800);
+  backupTimer = 0;
 }
 
-async function runAutoBackup() {
-  if (!dirHandle || restoreInProgress) return;
-  if (backupRunning) {
-    backupAgain = true;
-    return;
-  }
-  try {
-    if (typeof dirHandle.queryPermission === 'function') {
-      const permission = await dirHandle.queryPermission({ mode: 'readwrite' });
-      if (permission !== 'granted') return;
-    }
-  } catch (err) {
-    return;
-  }
-  backupRunning = true;
-  try {
-    await exportDbToFolder({ silent: true });
-  } catch (err) {
-    console.warn('Backup automático não gravado.', err);
-  } finally {
-    backupRunning = false;
-    if (backupAgain) {
-      backupAgain = false;
-      scheduleBackup();
-    }
-  }
-}
+async function runAutoBackup() { return; }
 
 function folderSupported() {
   return typeof window.showDirectoryPicker === 'function';
@@ -1191,27 +1161,8 @@ async function pickLibraryFolder() {
     setFolderEnabled(true);
     await saveDirHandle(handle);
 
-    // Uma instalação nova não tem dados locais. Se a pasta já tiver o backup,
-    // restaura antes de qualquer gravação automática para não sobrescrever o banco.
-    const found = await detectFolderBackup();
-    if (found) {
-      const hasLocalData = songs.length > 0 || lists.length > 0;
-      if (!hasLocalData) {
-        if (found.backup) {
-          toast('Backup encontrado na pasta. Restaurando automaticamente…');
-          await importDbFromFolder({ file: found.file, skipConfirm: true, auto: true });
-        }
-      } else if (confirm(
-        'Esta pasta já tem um backup do Sistema de Cifras' +
-        (found.backup && found.backup.exportedAt
-          ? ' (salvo em ' + new Date(found.backup.exportedAt).toLocaleString() + ')'
-          : '') +
-        '.\n\nOK = restaurar o backup da pasta neste aparelho.\n' +
-        'Cancelar = manter os dados atuais; o backup da pasta será substituído por eles.'
-      )) {
-        await importDbFromFolder({ file: found.file, skipConfirm: true, auto: true });
-      }
-    }
+    // Compatibilidade: não restauramos cifras-backup.json automaticamente.
+    // O índice oficial é .cifras-indice.json; backups antigos permanecem na pasta.
     return true;
   } catch (err) {
     if (err && err.name === 'AbortError') return false;
@@ -2244,23 +2195,13 @@ function openFolderModal() {
           <strong>Importar arquivos / pasta</strong> e selecione tudo o que está dentro dela
           (isso cria uma cópia no aplicativo).
         </p>`}
-    <p class="export-title">Banco de dados nesta pasta</p>
+    <p class="export-title">Índice de busca nesta pasta</p>
     <p class="export-info">
-      O banco (metadados, repertórios, textos e arquivos importados) é salvo em
-      <strong>cifras-backup.json</strong> nesta pasta, atualizado automaticamente quando algo muda.
-      Também é possível baixar o backup como arquivo .json e restaurá-lo em outro aparelho.
-      Numa instalação nova, ao escolher esta pasta o backup é restaurado automaticamente. As cifras
-      só são alteradas quando você importa um arquivo ou salva anotações em um PDF.
+      O app guarda metadados e o texto das cifras em <strong>${esc(INDEX_FILENAME)}</strong> na raiz da pasta.
+      Esse arquivo é atualizado em segundo plano quando a pasta é aberta. O app não grava mais
+      <strong>cifras-backup.json</strong>; se ele existir de versões antigas, ele não é apagado.
     </p>
     <p class="export-info" id="storageEstimate">Calculando espaço usado…</p>
-    <div class="modal-actions">
-      <button data-act="folder-backup" ${dirHandle ? '' : 'disabled'}>Salvar backup agora</button>
-      <button data-act="folder-restore" ${dirHandle ? '' : 'disabled'}>Restaurar backup desta pasta</button>
-    </div>
-    <div class="modal-actions">
-      <button data-act="backup-download">Baixar backup (.json)</button>
-      <button data-act="backup-import">Importar backup (.json)</button>
-    </div>
     <p class="export-title">Outros arquivos</p>
     <p class="export-info">Também é possível importar arquivos avulsos ou uma pasta inteira como cópia.</p>
     <div class="modal-actions">
@@ -4902,18 +4843,8 @@ function bindEvents() {
         await scanLibraryFolder();
       } else if (action === 'folder-index') {
         closeModal();
-        await indexFolderTexts();
-      } else if (action === 'folder-backup') {
-        closeModal();
-        await exportDbToFolder();
-      } else if (action === 'folder-restore') {
-        closeModal();
-        await importDbFromFolder();
-      } else if (action === 'backup-download') {
-        await exportBackupFile();
-      } else if (action === 'backup-import') {
-        const input = $('#backupInput');
-        if (input) input.click();
+        await refreshSearchIndexInBackground();
+        toast('Índice atualizado.');
       } else if (action === 'folder-forget') {
         if (confirm('Esquecer a pasta "' +
           ((dirHandle || pendingDirHandle) ? (dirHandle || pendingDirHandle).name : '') +
@@ -5219,16 +5150,20 @@ async function init() {
     console.warn('Pasta das cifras não revinculada.', err);
   }
 
+  // Restaura a pasta atual da sessão.
+  const savedFolder = session && (session.folderPath || session.currentFolderPath);
+  if (savedFolder && typeof savedFolder === 'string') {
+    currentFolderPath = savedFolder;
+  }
+
   // Reabre a cifra e a posição em que o usuário estava antes de minimizar.
   if (session && session.viewer) {
     try {
-      if (session.currentFolderPath) currentFolderPath = session.currentFolderPath;
       await restoreViewerSession(session);
     } catch (err) {
       console.warn('Não foi possível retomar a cifra anterior.', err);
     }
-  } else if (session && session.currentFolderPath) {
-    currentFolderPath = session.currentFolderPath;
+  } else if (savedFolder) {
     render();
   }
 
