@@ -22,6 +22,9 @@ const MAX_CANVAS_PIXELS = 6_000_000;
 const MAX_IMAGE_PIXELS = 24_000_000; // limita a conversão de imagens para PNG
 const MAX_ZIP_BYTES = 100 * 1024 * 1024; // aviso antes de montar zip muito grande
 const FOLDER_INDEX_KEY = 'cifras-folder-index';
+const INDEX_FILENAME = '.cifras-indice.json';
+let searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
+let indexRefreshRunning = false;
 const PRELOAD_RADIUS = 2; // músicas pré-carregadas para cada lado
 const PDF_OPTIONS = { isEvalSupported: false };
 
@@ -58,13 +61,14 @@ function exposeState() {
     get viewerOpen() { return typeof viewerOpen !== 'undefined' ? viewerOpen : false; },
     get activeSongId() { return typeof activeSongId !== 'undefined' ? activeSongId : null; },
   };
-  window.__actions = { pickLibraryFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath, renderLibrary };
+  window.__actions = { pickLibraryFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath, renderLibrary, loadSearchIndex, refreshSearchIndexInBackground };
   // Compat for tests/diagnostics (top-level let bindings aren't on window).
   window.viewerOpen = typeof viewerOpen !== 'undefined' ? viewerOpen : false;
   window.queue = queue.slice();
   window.queueSource = queueSource;
   window.currentFolderPath = currentFolderPath;
   window.q = q;
+  window.searchIndex = searchIndex;
 }
 
 let dragState = null;
@@ -675,6 +679,173 @@ async function clearFolderIndex() {
   try {
     await tx(['handles'], 'readwrite', (stores) => req(stores[0].delete(FOLDER_INDEX_KEY)));
   } catch (err) { /* ignore */ }
+}
+
+function normalizeIndex(raw) {
+  const entradas = (raw && typeof raw === 'object' && raw.entradas && typeof raw.entradas === 'object') ? raw.entradas : {};
+  return { versao: 1, geradoEm: Number((raw && raw.geradoEm) || 0), entradas };
+}
+
+function ensureSongFromIndexEntry(path, entry) {
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  if (!clean) return null;
+  let song = songs.find((item) => item.folderPath === clean);
+  const file = clean.split('/').pop() || clean;
+  if (!song) {
+    const id = uid();
+    song = {
+      id,
+      name: (entry && entry.nome) || file.replace(/\.[^.]+$/, ''),
+      file,
+      type: fileType(file),
+      size: Number((entry && entry.tamanho) || 0),
+      addedAt: Date.now(),
+      fav: !!(entry && entry.favorita),
+      artist: (entry && entry.artista) || '',
+      key: (entry && entry.tom) || '',
+      tags: Array.isArray(entry && entry.etiquetas) ? entry.etiquetas.slice() : [],
+      text: (entry && entry.texto) || '',
+      folderPath: clean
+    };
+    songs.push(song);
+    mem.songs.set(id, song);
+  } else {
+    if (entry) {
+      if (entry.nome) song.name = entry.nome;
+      if (entry.artista) song.artist = entry.artista;
+      if (entry.tom) song.key = entry.tom;
+      if (Array.isArray(entry.etiquetas)) song.tags = entry.etiquetas.slice();
+      if (typeof entry.favorita === 'boolean') song.fav = entry.favorita;
+      if (entry.texto) song.text = entry.texto;
+    }
+  }
+  mem.texts.set(song.id, song.text || '');
+  buildHay(song);
+  return song;
+}
+
+async function loadSearchIndex() {
+  searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
+  if (!dirHandle) return searchIndex;
+  try {
+    const handle = await dirHandle.getFileHandle(INDEX_FILENAME);
+    const file = await handle.getFile();
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    searchIndex = normalizeIndex(parsed);
+  } catch (err) {
+    searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
+  }
+  for (const [path, entry] of Object.entries(searchIndex.entradas || {})) {
+    ensureSongFromIndexEntry(path, entry);
+  }
+  try { exposeState(); } catch (err) {}
+  return searchIndex;
+}
+
+async function writeSearchIndex(index) {
+  if (!dirHandle) return false;
+  const payload = JSON.stringify(index);
+  const tmpName = INDEX_FILENAME + '.tmp';
+  const tmp = await dirHandle.getFileHandle(tmpName, { create: true });
+  const writable = await tmp.createWritable();
+  await writable.write(payload);
+  await writable.close();
+  // overwrite final
+  const finalHandle = await dirHandle.getFileHandle(INDEX_FILENAME, { create: true });
+  const fw = await finalHandle.createWritable();
+  await fw.write(payload);
+  await fw.close();
+  try { await dirHandle.removeEntry(tmpName); } catch (err) { /* ignore */ }
+  return true;
+}
+
+function indexedEntryFor(song) {
+  const path = song && song.folderPath ? song.folderPath : '';
+  const entry = path && searchIndex && searchIndex.entradas ? searchIndex.entradas[path] : null;
+  if (!entry) return song;
+  return Object.assign({}, song, {
+    name: entry.nome || song.name,
+    artist: entry.artista || song.artist || '',
+    key: entry.tom || song.key || '',
+    tags: Array.isArray(entry.etiquetas) && entry.etiquetas.length ? entry.etiquetas : (song.tags || []),
+    fav: typeof entry.favorita === 'boolean' ? entry.favorita : !!song.fav,
+    text: entry.texto || song.text || '',
+    size: typeof entry.tamanho === 'number' ? entry.tamanho : song.size,
+    modified: typeof entry.modificado === 'number' ? entry.modificado : song.modified
+  });
+}
+
+async function refreshSearchIndexInBackground() {
+  if (!dirHandle || indexRefreshRunning) return { changed: 0, skipped: 0 };
+  indexRefreshRunning = true;
+  try { window.indexRefreshRunning = true; } catch (err) {}
+  try {
+    const loaded = searchIndex && searchIndex.entradas ? searchIndex : await loadSearchIndex();
+    const oldEntries = loaded.entradas || {};
+    const files = [];
+    await collectFolderFiles(dirHandle, '', 0, files);
+    const nextEntries = {};
+    let changed = 0;
+    let scanned = 0;
+    for (const item of files) {
+      scanned++;
+      const path = item.path;
+      let file;
+      try { file = await item.handle.getFile(); } catch (err) { continue; }
+      const prev = oldEntries[path];
+      const same = prev && Number(prev.tamanho || 0) === Number(file.size || 0) && Number(prev.modificado || 0) === Number(file.lastModified || 0);
+      if (same) {
+        // keep metadata edits if song exists, but preserve previous text
+        const song = songs.find((s) => s.folderPath === path);
+        nextEntries[path] = {
+          nome: (song && song.name) || prev.nome || item.name.replace(/\.[^.]+$/, ''),
+          artista: (song && song.artist) || prev.artista || '',
+          tom: (song && song.key) || prev.tom || '',
+          etiquetas: (song && song.tags && song.tags.length ? song.tags : prev.etiquetas) || [],
+          favorita: (song && typeof song.fav === 'boolean') ? song.fav : !!prev.favorita,
+          texto: prev.texto || '',
+          tamanho: Number(file.size || 0),
+          modificado: Number(file.lastModified || 0)
+        };
+        continue;
+      }
+      changed++;
+      const song = songs.find((s) => s.folderPath === path);
+      let text = (prev && prev.texto) || '';
+      const type = fileType(item.name);
+      if (type === 'pdf' || type === 'docx') {
+        try {
+          const buf = await file.arrayBuffer();
+          const extracted = await extractText(file, buf);
+          if (typeof extracted === 'string' && extracted.trim()) text = extracted;
+        } catch (err) { /* keep previous text */ }
+      }
+      nextEntries[path] = {
+        nome: (song && song.name) || (prev && prev.nome) || item.name.replace(/\.[^.]+$/, ''),
+        artista: (song && song.artist) || (prev && prev.artista) || '',
+        tom: (song && song.key) || (prev && prev.tom) || '',
+        etiquetas: (song && song.tags && song.tags.length ? song.tags : (prev && prev.etiquetas)) || [],
+        favorita: (song && typeof song.fav === 'boolean') ? song.fav : !!(prev && prev.favorita),
+        texto: text || '',
+        tamanho: Number(file.size || 0),
+        modificado: Number(file.lastModified || 0)
+      };
+    }
+    const next = { versao: 1, geradoEm: Date.now(), entradas: nextEntries };
+    searchIndex = next;
+    try { await writeSearchIndex(next); } catch (err) { console.warn('Falha ao gravar índice', err); }
+    // update in-memory song text for search
+    songs.forEach((song) => {
+      const e = nextEntries[song.folderPath];
+      if (e && e.texto) { song.text = e.texto; mem.texts.set(song.id, e.texto); buildHay(song); }
+    });
+    try { exposeState(); } catch (err) {}
+    return { changed, scanned };
+  } finally {
+    indexRefreshRunning = false;
+    try { window.indexRefreshRunning = false; } catch (err) {}
+  }
 }
 
 /* ============================================================
@@ -2385,15 +2556,17 @@ function filtered() {
   const terms = norm(q).split(/\s+/).filter(Boolean);
 
   const visible = songs.filter((song) => {
+    const source = indexedEntryFor(song);
     if (tag) {
       if (tag === '★') {
-        if (!song.fav) return false;
-      } else if (!(song.tags || []).includes(tag)) {
+        if (!source.fav) return false;
+      } else if (!((source.tags || []).includes(tag))) {
         return false;
       }
     }
     if (!terms.length) return true;
-    return terms.every((word) => (song._hay || '').includes(word));
+    const hay = source._hay || buildHay(source);
+    return terms.every((word) => hay.includes(word));
   });
 
   const byName = (a, b) => a.name.localeCompare(b.name, 'pt', { sensitivity: 'base' });
@@ -4435,7 +4608,9 @@ function bindEvents() {
           if (ok) {
             closeModal();
             currentFolderPath = '';
+            await loadSearchIndex();
             await renderLibrary();
+            refreshSearchIndexInBackground().catch((err) => console.warn('Reindexação falhou', err));
             saveSession();
           } else if (!dirHandle) {
             openFolderModal();
@@ -4950,7 +5125,9 @@ async function init() {
   try {
     await restoreDirHandle();
     if (dirHandle) {
-      await scanLibraryFolder({ silent: true });
+      await loadSearchIndex();
+      render();
+      refreshSearchIndexInBackground().catch((err) => console.warn('Reindexação falhou', err));
     } else if (pendingDirHandle) {
       toast('Toque em Pasta das cifras para liberar o acesso.');
     }
@@ -4961,10 +5138,14 @@ async function init() {
   // Reabre a cifra e a posição em que o usuário estava antes de minimizar.
   if (session && session.viewer) {
     try {
+      if (session.currentFolderPath) currentFolderPath = session.currentFolderPath;
       await restoreViewerSession(session);
     } catch (err) {
       console.warn('Não foi possível retomar a cifra anterior.', err);
     }
+  } else if (session && session.currentFolderPath) {
+    currentFolderPath = session.currentFolderPath;
+    render();
   }
 
   if (location.protocol === 'file:') {

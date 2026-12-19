@@ -195,3 +195,27 @@ class BrowserApp:
         (self._tmp / "index_mock.html").write_text(html)
         self.open("/index_mock.html", sync=False)
         return self
+
+    def inject_index(self, index_obj):
+        data = json.dumps(index_obj, ensure_ascii=False).encode('utf-8')
+        # write into mock fs by updating the in-memory map after page load
+        script = r"""
+        (function(payload){
+          const bytes = new Uint8Array(payload);
+          window.__testFiles.set('.cifras-indice.json', { bytes, mime: 'application/json', mtime: Date.now() });
+        })(arguments[0]);
+        """
+        # page must already be opened with mock
+        self.page.execute_script(script, list(data))
+
+    def read_mock_file(self, path):
+        # read from mock fs via browser
+        b = self.page.execute_script(r"""
+          const p = String(arguments[0]||'').replace(/^\/+|\/+$/g,'');
+          const e = window.__testFiles.get(p);
+          if (!e) return null;
+          return Array.from(e.bytes);
+        """, path)
+        if b is None:
+            return None
+        return bytes(b)
