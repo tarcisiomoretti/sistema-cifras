@@ -1,5 +1,8 @@
 import unittest
 
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+
 from tests.browser_harness import BrowserApp
 
 
@@ -113,6 +116,27 @@ class TwoRootsHarnessTest(unittest.TestCase):
             self.assertNotIn("directory:R1", listed["bank"])
             self.assertIn("directory:R1", listed["general"])
             self.assertNotIn("file:01 - A.pdf", listed["general"])
+        finally:
+            app.stop()
+
+    def test_modal_tem_duas_pastas(self):
+        app = BrowserApp(); app.start()
+        try:
+            app.mock_folders([], [], [], [])
+            app.page.find_element(By.ID, 'folderBtn').click()
+            modal = WebDriverWait(app.page, 8).until(
+                lambda d: d.find_element(By.ID, "modalBody")
+            )
+            self.assertIsNotNone(modal.find_element(By.CSS_SELECTOR, '[data-act="folder-pick-banco"]'))
+            self.assertIsNotNone(modal.find_element(By.CSS_SELECTOR, '[data-act="folder-pick-geral"]'))
+            # Escolher uma pasta reabre o modal; a outra continua disponível.
+            app.page.find_element(By.CSS_SELECTOR, '[data-act="folder-pick-banco"]').click()
+            WebDriverWait(app.page, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-act="folder-pick-geral"]'))
+            app.page.find_element(By.CSS_SELECTOR, '[data-act="folder-pick-geral"]').click()
+            WebDriverWait(app.page, 8).until(lambda d: d.execute_script(
+                "return !!window.__actions.rootHandle('bank') && !!window.__actions.rootHandle('general')"))
+            self.assertEqual(app.page.execute_script("return window.__actions.rootHandle('bank').name"), "Banco")
+            self.assertEqual(app.page.execute_script("return window.__actions.rootHandle('general').name"), "Geral")
         finally:
             app.stop()
 

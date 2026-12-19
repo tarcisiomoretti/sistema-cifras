@@ -60,7 +60,12 @@ function exposeState() {
     get viewerOpen() { return typeof viewerOpen !== 'undefined' ? viewerOpen : false; },
     get activeSongId() { return typeof activeSongId !== 'undefined' ? activeSongId : null; },
   };
-  window.__actions = { pickLibraryFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath, renderLibrary, loadSearchIndex, refreshSearchIndexInBackground };
+  window.__actions = {
+    pickLibraryFolder, pickRootFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath,
+    renderLibrary, loadSearchIndex, refreshSearchIndexInBackground,
+    rootHandle: (area) => rootHandle(area),
+    songsSnapshot: () => songs.map((s) => ({ id: s.id, rootKey: s.rootKey || (s.folderPath ? 'bank' : null), originId: s.originId || s.id, folderPath: s.folderPath || '' })),
+  };
   // Compat for tests/diagnostics (top-level let bindings aren't on window).
   window.viewerOpen = typeof viewerOpen !== 'undefined' ? viewerOpen : false;
   window.queue = queue.slice();
@@ -156,7 +161,7 @@ function parentFolderPath(path) {
 }
 
 async function getDirHandleForPath(path) {
-  let handle = dirHandle;
+  let handle = bankHandle;
   if (!handle) return null;
   const clean = String(path || '').replace(/^\/+|\/+$/g, '');
   if (!clean) return handle;
@@ -168,7 +173,7 @@ async function getDirHandleForPath(path) {
 
 async function readFolderEntriesForPath(path) {
   const current = String(path || '').replace(/^\/+|\/+$/g, '');
-  if (!dirHandle) {
+  if (!bankHandle) {
     const files = songs.filter((song) => !song.missing).sort((a, b) => naturalNameCompare(a.name || a.file, b.name || b.file));
     folderEntriesCache = { path: current, folders: [], files };
     return folderEntriesCache;
@@ -713,9 +718,9 @@ function ensureSongFromIndexEntry(path, entry) {
 
 async function loadSearchIndex() {
   searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
-  if (!dirHandle) return searchIndex;
+  if (!bankHandle) return searchIndex;
   try {
-    const handle = await dirHandle.getFileHandle(INDEX_FILENAME);
+    const handle = await bankHandle.getFileHandle(INDEX_FILENAME);
     const file = await handle.getFile();
     const text = await file.text();
     const parsed = JSON.parse(text);
@@ -731,19 +736,19 @@ async function loadSearchIndex() {
 }
 
 async function writeSearchIndex(index) {
-  if (!dirHandle) return false;
+  if (!bankHandle) return false;
   const payload = JSON.stringify(index);
   const tmpName = INDEX_FILENAME + '.tmp';
-  const tmp = await dirHandle.getFileHandle(tmpName, { create: true });
+  const tmp = await bankHandle.getFileHandle(tmpName, { create: true });
   const writable = await tmp.createWritable();
   await writable.write(payload);
   await writable.close();
   // overwrite final
-  const finalHandle = await dirHandle.getFileHandle(INDEX_FILENAME, { create: true });
+  const finalHandle = await bankHandle.getFileHandle(INDEX_FILENAME, { create: true });
   const fw = await finalHandle.createWritable();
   await fw.write(payload);
   await fw.close();
-  try { await dirHandle.removeEntry(tmpName); } catch (err) { /* ignore */ }
+  try { await bankHandle.removeEntry(tmpName); } catch (err) { /* ignore */ }
   return true;
 }
 
@@ -764,14 +769,14 @@ function indexedEntryFor(song) {
 }
 
 async function refreshSearchIndexInBackground() {
-  if (!dirHandle || indexRefreshRunning) return { changed: 0, skipped: 0 };
+  if (!bankHandle || indexRefreshRunning) return { changed: 0, skipped: 0 };
   indexRefreshRunning = true;
   try { window.indexRefreshRunning = true; } catch (err) {}
   try {
     const loaded = searchIndex && searchIndex.entradas ? searchIndex : await loadSearchIndex();
     const oldEntries = loaded.entradas || {};
     const files = [];
-    await collectFolderFiles(dirHandle, '', 0, files);
+    await collectFolderFiles(bankHandle, '', 0, files);
     const nextEntries = {};
     let changed = 0;
     let scanned = 0;
@@ -1011,7 +1016,7 @@ function metaOf(song) {
 }
 
 /* ============================================================
-   Pasta das cifras: a pasta escolhida no tablet vira a biblioteca.
+   Pastas das cifras: banco (leitura/indexação) e geral (repertórios).
    O app só LÊ os arquivos; nada é copiado, movido ou apagado.
    ============================================================ */
 const LIBRARY_DIR_KEY = 'cifras-pasta';
@@ -1019,13 +1024,32 @@ const OLD_DIR_KEY = 'cifras-dir';
 const HIDDEN_KEY = 'cifras-ocultas';
 const MAX_FOLDER_FILES = 5000;
 const MAX_FOLDER_DEPTH = 12;
+const ROOT_CONFIG = {
+  bank: { key: 'bank', pickerId: 'cifras-banco', label: 'Banco' },
+  general: { key: 'general', pickerId: 'cifras-geral', label: 'Geral' }
+};
 
-let dirHandle = null;          // FileSystemDirectoryHandle com acesso liberado
-let pendingDirHandle = null;   // pasta salva que ainda precisa de permissão
+let bankHandle = null;
+let generalHandle = null;
+let pendingBankHandle = null;
+let pendingGeneralHandle = null;
 let folderScanning = false;
 let folderIndexing = false;
 let backupTimer = 0;
 const indexingIds = new Set();
+
+function rootState(area) {
+  if (area === 'general') return { get handle() { return generalHandle; }, set handle(v) { generalHandle = v; }, get pending() { return pendingGeneralHandle; }, set pending(v) { pendingGeneralHandle = v; } };
+  return { get handle() { return bankHandle; }, set handle(v) { bankHandle = v; }, get pending() { return pendingBankHandle; }, set pending(v) { pendingBankHandle = v; } };
+}
+function setRootHandle(area, handle) { if (area === 'general') generalHandle = handle; else bankHandle = handle; }
+function setPendingRootHandle(area, handle) { if (area === 'general') pendingGeneralHandle = handle; else pendingBankHandle = handle; }
+function getRootHandle(area) { return area === 'general' ? generalHandle : bankHandle; }
+function getPendingRootHandle(area) { return area === 'general' ? pendingGeneralHandle : pendingBankHandle; }
+
+function rootHandle(area) {
+  return getRootHandle(area) || null;
+}
 
 function scheduleBackup() {
   clearTimeout(backupTimer);
@@ -1056,58 +1080,68 @@ function setFolderEnabled(on) {
 }
 
 /* O handle não vai para o localStorage; guardamos no IndexedDB. */
-async function saveDirHandle(handle) {
+async function saveRootHandle(area, handle) {
   try {
     if (!db) return;
-    await tx(['handles'], 'readwrite', (stores) => req(stores[0].put(handle, 'library')));
+    await tx(['handles'], 'readwrite', (stores) => req(stores[0].put(handle, area)));
   } catch (err) { /* alguns navegadores recusam guardar o handle */ }
 }
 
-async function restoreDirHandle() {
-  if (dirHandle) return dirHandle;
-  if (!folderEnabled()) return null;
+async function saveDirHandle(handle) { return saveRootHandle('bank', handle); }
+
+async function restoreRootHandle(area) {
+  const existing = getRootHandle(area);
+  if (existing) return existing;
+  if (area === 'bank' && !folderEnabled()) return null;
 
   try {
     if (!db) return null;
-    let handle = await getOne('handles', 'library');
-    if (!handle) handle = await getOne('handles', 'dir');
+    let handle = await getOne('handles', area);
+    if (!handle && area === 'bank') handle = await getOne('handles', 'library');
+    if (!handle && area === 'bank') handle = await getOne('handles', 'dir');
     if (!handle) return null;
 
     const permission = await handle.queryPermission({ mode: 'readwrite' });
     if (permission === 'granted') {
-      dirHandle = handle;
-      pendingDirHandle = null;
+      setRootHandle(area, handle);
+      setPendingRootHandle(area, null);
     } else if (permission === 'prompt') {
-      pendingDirHandle = handle;
+      setPendingRootHandle(area, handle);
     } else {
       return null;
     }
-    if (!(await getOne('handles', 'library'))) await saveDirHandle(handle);
-    setFolderEnabled(true);
-    return dirHandle || handle;
+    // Migração read-only: adota library/dir sem apagar a chave antiga.
+    if (area === 'bank') {
+      if (!(await getOne('handles', 'bank'))) await saveRootHandle('bank', handle);
+      setFolderEnabled(true);
+    }
+    return getRootHandle(area) || handle;
   } catch (err) {
     console.warn('Não foi possível revincular a pasta das cifras.', err);
     return null;
   }
 }
 
-async function ensureFolderPermission() {
-  if (dirHandle) {
+async function restoreDirHandle() { return restoreRootHandle('bank'); }
+
+async function ensureRootPermission(area) {
+  const current = getRootHandle(area);
+  if (current) {
     try {
-      if (await dirHandle.queryPermission({ mode: 'readwrite' }) === 'granted') return true;
+      if (await current.queryPermission({ mode: 'readwrite' }) === 'granted') return true;
     } catch (err) { /* tenta pedir de novo */ }
   }
 
-  const handle = pendingDirHandle || dirHandle;
+  const handle = getPendingRootHandle(area) || current;
   if (!handle) return false;
 
   try {
     const asked = await handle.requestPermission({ mode: 'readwrite' });
     if (asked === 'granted') {
-      dirHandle = handle;
-      pendingDirHandle = null;
-      setFolderEnabled(true);
-      await saveDirHandle(handle);
+      setRootHandle(area, handle);
+      setPendingRootHandle(area, null);
+      await saveRootHandle(area, handle);
+      if (area === 'bank') setFolderEnabled(true);
       return true;
     }
   } catch (err) {
@@ -1116,27 +1150,31 @@ async function ensureFolderPermission() {
   return false;
 }
 
-async function pickLibraryFolder() {
+async function ensureFolderPermission() { return ensureRootPermission('bank'); }
+
+async function pickRootFolder(area) {
   if (!folderSupported()) {
     toast('Este navegador não deixa escolher uma pasta. Use “Importar arquivos”.', 'error');
     return false;
   }
+  const cfg = ROOT_CONFIG[area] || ROOT_CONFIG.bank;
   try {
     let handle;
     try {
-      handle = await window.showDirectoryPicker({ id: 'cifras', mode: 'readwrite', startIn: 'documents' });
+      handle = await window.showDirectoryPicker({ id: cfg.pickerId, mode: 'readwrite', startIn: 'documents' });
     } catch (err) {
       if (err && err.name === 'AbortError') return false;
       // Navegadores mais antigos não aceitam as opções.
       handle = await window.showDirectoryPicker();
     }
-    dirHandle = handle;
-    pendingDirHandle = null;
-    setFolderEnabled(true);
-    await saveDirHandle(handle);
-
-    // Compatibilidade: não restauramos cifras-backup.json automaticamente.
-    // O índice oficial é .cifras-indice.json; backups antigos permanecem na pasta.
+    setRootHandle(area, handle);
+    setPendingRootHandle(area, null);
+    await saveRootHandle(area, handle);
+    if (area === 'bank') {
+      setFolderEnabled(true);
+      // Compatibilidade: não restauramos cifras-backup.json automaticamente.
+      // O índice oficial é .cifras-indice.json; backups antigos permanecem na pasta.
+    }
     return true;
   } catch (err) {
     if (err && err.name === 'AbortError') return false;
@@ -1146,16 +1184,22 @@ async function pickLibraryFolder() {
   }
 }
 
-async function forgetLibraryFolder() {
-  dirHandle = null;
-  pendingDirHandle = null;
-  setFolderEnabled(false);
+async function pickLibraryFolder() { return pickRootFolder('bank'); }
+
+async function forgetRootFolder(area) {
+  setRootHandle(area, null);
+  setPendingRootHandle(area, null);
   try {
-    await deleteOne('handles', 'library');
-    await deleteOne('handles', 'dir');
-    await clearFolderIndex();
+    await deleteOne('handles', area);
+    // library/dir são fontes de migração legadas read-only: não apagar.
+    if (area === 'bank') {
+      setFolderEnabled(false);
+      await clearFolderIndex();
+    }
   } catch (err) { /* ignore */ }
 }
+
+async function forgetLibraryFolder() { return forgetRootFolder('bank'); }
 
 function hiddenPaths() {
   try {
@@ -1181,11 +1225,11 @@ function hideFolderPath(path) {
 }
 
 async function getFileByPath(path) {
-  if (!dirHandle || !path) return null;
+  if (!bankHandle || !path) return null;
   const parts = String(path).split('/').filter(Boolean);
   if (!parts.length) return null;
   try {
-    let folder = dirHandle;
+    let folder = bankHandle;
     for (let index = 0; index < parts.length - 1; index++) {
       folder = await folder.getDirectoryHandle(parts[index]);
     }
@@ -1212,13 +1256,13 @@ async function moveOriginalBackup() { return null; }
 
 /* Procura pelo nome/tamanho quando o caminho guardado no backup está velho. */
 async function findFolderFileByMeta(song) {
-  if (!dirHandle || !song) return null;
+  if (!bankHandle || !song) return null;
   const wantedName = song.file || String(song.folderPath || '').split('/').pop();
   if (!wantedName) return null;
   const wanted = comparableName(wantedName);
   let items;
   try {
-    items = await collectFolderFiles(dirHandle, '', 0, []);
+    items = await collectFolderFiles(bankHandle, '', 0, []);
   } catch (err) {
     return null;
   }
@@ -1242,19 +1286,19 @@ async function loadFile(song, options = {}) {
   if (!song) return null;
   const fresh = !!options.fresh;
   if (!fresh && preloadedFiles.has(song.id)) return preloadedFiles.get(song.id);
-  const hadFolder = Boolean(dirHandle);
-  if (song.folderPath && !dirHandle) {
+  const hadFolder = Boolean(bankHandle);
+  if (song.folderPath && !bankHandle) {
     // Depois de reiniciar/reinstalar, o navegador pode deixar a pasta apenas
     // com permissão "prompt". A abertura da cifra é um gesto do usuário,
     // então aproveitamos para pedir o acesso antes de dizer que sumiu.
     await restoreDirHandle();
-    if (!dirHandle && pendingDirHandle) await ensureFolderPermission();
+    if (!bankHandle && pendingBankHandle) await ensureFolderPermission();
   }
-  if (!hadFolder && dirHandle && song.folderPath) {
+  if (!hadFolder && bankHandle && song.folderPath) {
     // A pasta acabou de ser reconectada. Não re-sincroniza toda a biblioteca
     // automaticamente ao abrir um arquivo; use "Atualizar lista" se precisar.
   }
-  if (song.folderPath && dirHandle) {
+  if (song.folderPath && bankHandle) {
     const file = await getFileByPath(song.folderPath);
     if (file) return file;
     const found = await findFolderFileByMeta(song);
@@ -1265,10 +1309,10 @@ async function loadFile(song, options = {}) {
       return found.file;
     }
   }
-  if (song.storage === 'folder' && dirHandle && song.file) {
+  if (song.storage === 'folder' && bankHandle && song.file) {
     // Compatibilidade com arquivos gravados na raiz da pasta por versões antigas.
     try {
-      const handle = await dirHandle.getFileHandle(song.file);
+      const handle = await bankHandle.getFileHandle(song.file);
       const file = await handle.getFile();
       if (file) return file;
     } catch (err) { /* segue para o IndexedDB */ }
@@ -1383,7 +1427,7 @@ async function scanLibraryFolder(options = {}) {
     if (!options.silent) toast('A pasta já está sendo lida.', 'error');
     return null;
   }
-  if (!dirHandle) {
+  if (!bankHandle) {
     const restored = await restoreDirHandle();
     if (!restored) {
       if (!options.silent) openFolderModal();
@@ -1442,10 +1486,10 @@ async function scanLibraryFolder(options = {}) {
   };
 
   try {
-    if (options.silent && dirHandle) {
+    if (options.silent && bankHandle) {
       try {
         cachedIndex = await getFolderIndex();
-        if (cachedIndex && cachedIndex.dirName === dirHandle.name && Array.isArray(cachedIndex.entries) && cachedIndex.entries.length) {
+        if (cachedIndex && cachedIndex.dirName === bankHandle.name && Array.isArray(cachedIndex.entries) && cachedIndex.entries.length) {
           usedCache = true;
           setProgress(0.1, 'Verificando com índice da pasta…');
           for (const entry of cachedIndex.entries) {
@@ -1459,8 +1503,8 @@ async function scanLibraryFolder(options = {}) {
     }
 
     if (!usedCache) {
-      setProgress(0.05, 'Lendo a pasta ' + dirHandle.name + '…');
-      const items = await collectFolderFiles(dirHandle, '', 0, []);
+      setProgress(0.05, 'Lendo a pasta ' + bankHandle.name + '…');
+      const items = await collectFolderFiles(bankHandle, '', 0, []);
       if (items.length >= MAX_FOLDER_FILES) limitReached = true;
       const scannedPaths = new Set(items.map((item) => comparablePath(item.path)));
 
@@ -1570,9 +1614,9 @@ async function scanLibraryFolder(options = {}) {
       }
       }
 
-      if (!options.silent && dirHandle) {
+      if (!options.silent && bankHandle) {
         try {
-          await saveFolderIndex({ dirName: dirHandle.name, scannedAt: Date.now(), entries: indexEntries });
+          await saveFolderIndex({ dirName: bankHandle.name, scannedAt: Date.now(), entries: indexEntries });
         } catch (err) { /* ignore */ }
       }
     } else if (usedCache && cachedIndex) {
@@ -1695,7 +1739,7 @@ async function indexFolderTexts() {
     toast('A preparação da busca já está em andamento.', 'error');
     return;
   }
-  if (!dirHandle && !(await restoreDirHandle())) {
+  if (!bankHandle && !(await restoreDirHandle())) {
     toast('Escolha a pasta das cifras primeiro.', 'error');
     return;
   }
@@ -1758,9 +1802,9 @@ function base64ToBlob(base64, mimeType = 'application/octet-stream') {
 }
 
 async function writeFileToFolder(filename, content) {
-  if (!dirHandle) return null;
+  if (!bankHandle) return null;
   try {
-    const handle = await dirHandle.getFileHandle(filename, { create: true });
+    const handle = await bankHandle.getFileHandle(filename, { create: true });
     const writable = await handle.createWritable();
     await writable.write(content);
     await writable.close();
@@ -1772,10 +1816,10 @@ async function writeFileToFolder(filename, content) {
 }
 
 async function writeFileByPath(path, content) {
-  if (!dirHandle) return null;
+  if (!bankHandle) return null;
   const parts = String(path || '').split('/').filter(Boolean);
   if (!parts.length) return null;
-  let folder = dirHandle;
+  let folder = bankHandle;
   for (let index = 0; index < parts.length - 1; index++) {
     folder = await folder.getDirectoryHandle(parts[index], { create: true });
   }
@@ -1787,10 +1831,10 @@ async function writeFileByPath(path, content) {
 }
 
 async function removeFileByPath(path) {
-  if (!dirHandle) throw new Error('Pasta não conectada.');
+  if (!bankHandle) throw new Error('Pasta não conectada.');
   const parts = String(path || '').split('/').filter(Boolean);
   if (!parts.length) throw new Error('Caminho inválido.');
-  let folder = dirHandle;
+  let folder = bankHandle;
   for (let index = 0; index < parts.length - 1; index++) {
     folder = await folder.getDirectoryHandle(parts[index]);
   }
@@ -1798,9 +1842,9 @@ async function removeFileByPath(path) {
 }
 
 async function readFileFromFolder(filename) {
-  if (!dirHandle) return null;
+  if (!bankHandle) return null;
   try {
-    const handle = await dirHandle.getFileHandle(filename);
+    const handle = await bankHandle.getFileHandle(filename);
     return await handle.getFile();
   } catch (err) {
     return null;
@@ -1881,42 +1925,50 @@ async function exportBackupFile() {
 async function importDbFromFolder() { return null; }
 
 function openFolderModal() {
-  const handle = dirHandle || pendingDirHandle;
-  const name = handle ? handle.name : '';
-  const needsPermission = !dirHandle && Boolean(pendingDirHandle);
+  const bank = bankHandle || pendingBankHandle;
+  const general = generalHandle || pendingGeneralHandle;
+  const bankNeedsPermission = !bankHandle && Boolean(pendingBankHandle);
+  const generalNeedsPermission = !generalHandle && Boolean(pendingGeneralHandle);
   const mapped = songs.filter((song) => song.folderPath).length;
   const missing = songs.filter((song) => song.missing).length;
   const supported = folderSupported();
 
+  const areaBlock = (area, handle, needsPermission, label, hint) => {
+    const name = handle ? handle.name : '';
+    return `
+      <p class="export-title">${esc(label)}</p>
+      ${name
+        ? `<p class="export-info">Pasta: <strong>${esc(name)}</strong>
+            ${needsPermission ? ' · <strong>acesso precisa ser liberado</strong>' : ''}</p>`
+        : `<p class="export-info">${esc(hint)}</p>`}
+      <div class="modal-actions">
+        <button class="primary grow" data-act="folder-pick-${area}">${name ? 'Trocar pasta' : 'Escolher pasta'}</button>
+        ${name ? `<button data-act="folder-permission-${area}">${needsPermission ? 'Liberar acesso' : 'Reconectar'}</button>` : ''}
+      </div>
+      ${name ? `<div class="modal-actions"><button class="danger" data-act="folder-forget-${area}">Esquecer esta pasta</button></div>` : ''}`;
+  };
+
   $('#modalBody').innerHTML = `
-    <h2 id="modalTitle">Pasta das cifras</h2>
-    ${name
-      ? `<p class="export-info">Pasta: <strong>${esc(name)}</strong>
-          ${needsPermission ? ' · <strong>acesso precisa ser liberado</strong>' : ''}</p>`
-      : ''}
+    <h2 id="modalTitle">Pastas das cifras</h2>
     ${mapped
       ? `<p class="export-info">${mapped} arquivo(s) da pasta na biblioteca${missing ? ' · ' + missing + ' ausente(s)' : ''}.</p>`
       : ''}
     ${supported
-      ? `<p class="export-info">
-          Escolha a pasta do tablet onde já estão as cifras. O app lê PDF, DOCX, DOC e imagens
-          (PNG/JPG) direto da pasta. Ao importar, o arquivo pode ser salvo nela. Ao adicionar ou remover arquivos, toque em <strong>Atualizar lista</strong>.
-        </p>
+      ? `
+        ${areaBlock('banco', bank, bankNeedsPermission, 'Banco de cifras', 'Pasta onde já estão as cifras (PDF/DOCX/imagens). Usada para busca e importação.')}
         <div class="modal-actions">
-          <button class="primary grow" data-act="folder-pick">${name ? 'Trocar pasta' : 'Escolher pasta do tablet'}</button>
-          ${name ? `<button data-act="folder-permission">${needsPermission ? 'Liberar acesso' : 'Reconectar'}</button>` : ''}
+          <button data-act="folder-scan" ${bankHandle ? '' : 'disabled'}>Atualizar lista</button>
         </div>
-        <div class="modal-actions">
-          <button data-act="folder-scan" ${dirHandle ? '' : 'disabled'}>Atualizar lista</button>
-        </div>`
+        ${areaBlock('geral', general, generalNeedsPermission, 'Pasta geral (repertórios)', 'Pasta com subpastas; cada subpasta é um repertório. Pode ser escolhida independentemente do banco.')}
+      `
       : `<p class="export-info export-warn">
           Este navegador não permite escolher uma pasta. Nesse caso, use
           <strong>Importar arquivos / pasta</strong> e selecione tudo o que está dentro dela
           (isso cria uma cópia no aplicativo).
         </p>`}
-    <p class="export-title">Índice de busca nesta pasta</p>
+    <p class="export-title">Índice de busca do banco</p>
     <p class="export-info">
-      O app guarda metadados e o texto das cifras em <strong>${esc(INDEX_FILENAME)}</strong> na raiz da pasta.
+      O app guarda metadados e o texto das cifras em <strong>${esc(INDEX_FILENAME)}</strong> na raiz do banco.
       Esse arquivo é atualizado em segundo plano quando a pasta é aberta.
     </p>
     <p class="export-info" id="storageEstimate">Calculando espaço usado…</p>
@@ -1928,11 +1980,6 @@ function openFolderModal() {
         ? `<button data-act="folder-unhide">Mostrar ${hiddenPaths().length} oculto(s)</button>`
         : ''}
     </div>
-    ${name
-      ? `<div class="modal-actions">
-          <button class="danger" data-act="folder-forget">Esquecer esta pasta</button>
-        </div>`
-      : ''}
     <div class="modal-actions">
       <button data-act="cancel-export">Fechar</button>
     </div>
@@ -2044,7 +2091,7 @@ async function importFiles(fileList, options = {}) {
     await requestPersistence();
 
     let canWriteFolder = false;
-    if (copyToFolder && (dirHandle || pendingDirHandle)) {
+    if (copyToFolder && (bankHandle || pendingBankHandle)) {
       canWriteFolder = await ensureFolderPermission();
       if (!canWriteFolder) {
         toast('Sem permissão de escrita na pasta: as cifras serão guardadas só no app.', 'error');
@@ -2283,11 +2330,11 @@ async function renderLibrary() {
   }
   const tags = Array.from(new Set(songs.flatMap((song) => song.tags || [])))
     .sort((a, b) => a.localeCompare(b, 'pt', { sensitivity: 'base' }));
-  const folderName = dirHandle ? dirHandle.name : (pendingDirHandle ? pendingDirHandle.name : '');
+  const folderName = bankHandle ? bankHandle.name : (pendingBankHandle ? pendingBankHandle.name : '');
   const searching = norm(q).trim().length > 0 || Boolean(tag);
   const visible = filtered();
 
-  if (!dirHandle) {
+  if (!bankHandle) {
     $('#main').innerHTML = `
       <div class="bar">
         <button class="primary" data-act="open-folder">
@@ -3161,9 +3208,9 @@ async function songsForFolderExport() {
 }
 
 async function openFolderExportModal() {
-  if (!dirHandle) { toast('Escolha a pasta das cifras primeiro.'); return; }
+  if (!bankHandle) { toast('Escolha a pasta das cifras primeiro.'); return; }
   const files = await songsForFolderExport();
-  const list = { id: '__folder__', name: currentFolderPath ? currentFolderPath.split('/').pop() : (dirHandle.name || 'Pasta'), items: files.map((s) => s.id) };
+  const list = { id: '__folder__', name: currentFolderPath ? currentFolderPath.split('/').pop() : (bankHandle.name || 'Pasta'), items: files.map((s) => s.id) };
   window.__folderExportList = list;
   const exportableZip = files.filter((song) => !song.missing);
   const exportablePdf = files.filter((song) => song && (song.type === 'pdf' || song.type === 'image'));
@@ -3467,7 +3514,7 @@ async function deleteFolderFile(song) {
     toast('Este arquivo não está na pasta mapeada.', 'error');
     return;
   }
-  if (!dirHandle) {
+  if (!bankHandle) {
     const restored = await restoreDirHandle();
     if (!restored) {
       toast('Conecte a pasta das cifras para apagar o arquivo.', 'error');
@@ -3571,7 +3618,7 @@ function invalidatePreloadedSong(songId, blob) {
 
 async function preloadSong(song, token) {
   if (!song || song.missing) return;
-  if (song.folderPath && !dirHandle) return;
+  if (song.folderPath && !bankHandle) return;
   if (preloadedFiles.has(song.id) &&
     (song.type !== 'pdf' || preloadedPdfDocs.has(song.id) || !window.pdfjsLib)) return;
 
@@ -3780,7 +3827,7 @@ async function showSong() {
   if (token !== renderGeneration) return;
 
   if (!blob) {
-    const needsReconnect = !dirHandle;
+    const needsReconnect = !bankHandle;
     if (song.folderPath && needsReconnect) {
       body.innerHTML = '<div class="viewer-msg">A pasta das cifras não está conectada.<br>' +
         'Toque em “Pasta das cifras” e depois em “Reconectar” para liberar o acesso.</div>';
@@ -4135,7 +4182,7 @@ function updatePageJumpButton(song) {
 function openLocateModal() {
   const song = currentSong();
   if (!song) return;
-  const folderName = dirHandle ? dirHandle.name : (pendingDirHandle ? pendingDirHandle.name : '');
+  const folderName = bankHandle ? bankHandle.name : (pendingBankHandle ? pendingBankHandle.name : '');
   const relative = song.folderPath || '';
   const isFolder = Boolean(relative);
 
@@ -4310,7 +4357,7 @@ function bindEvents() {
             await renderLibrary();
             refreshSearchIndexInBackground().catch((err) => console.warn('Reindexação falhou', err));
             saveSession();
-          } else if (!dirHandle) {
+          } else if (!bankHandle) {
             openFolderModal();
           }
           break;
@@ -4513,17 +4560,38 @@ function bindEvents() {
         closeModal();
       } else if (action === 'cancel-export') {
         closeModal();
-      } else if (action === 'folder-pick') {
-        const ok = await pickLibraryFolder();
+      } else if (action === 'folder-pick-banco') {
+        const ok = await pickRootFolder('bank');
         if (ok) {
-          closeModal();
-          await scanLibraryFolder();
+          await clearFolderIndex();
+          toast('Pasta do banco escolhida. Lendo as cifras…');
+          openFolderModal();
+          await importFromFolder();
+          await refreshSearchIndexInBackground({ force: true });
         }
-      } else if (action === 'folder-permission') {
-        const ok = await ensureFolderPermission();
+      } else if (action === 'folder-pick-geral') {
+        const ok = await pickRootFolder('general');
         if (ok) {
-          closeModal();
-          await scanLibraryFolder();
+          toast('Pasta geral escolhida.');
+          openFolderModal();
+          render();
+        }
+      } else if (action === 'folder-permission-banco') {
+        const ok = await ensureRootPermission('bank');
+        if (ok) {
+          toast('Acesso à pasta do banco liberado.');
+          openFolderModal();
+          await importFromFolder();
+          await refreshSearchIndexInBackground();
+        } else {
+          toast('Não foi possível liberar o acesso à pasta.', 'error');
+        }
+      } else if (action === 'folder-permission-geral') {
+        const ok = await ensureRootPermission('general');
+        if (ok) {
+          toast('Acesso à pasta geral liberado.');
+          openFolderModal();
+          render();
         } else {
           toast('Não foi possível liberar o acesso à pasta.', 'error');
         }
@@ -4534,14 +4602,32 @@ function bindEvents() {
         closeModal();
         await refreshSearchIndexInBackground();
         toast('Índice atualizado.');
-      } else if (action === 'folder-forget') {
-        if (confirm('Esquecer a pasta "' +
-          ((dirHandle || pendingDirHandle) ? (dirHandle || pendingDirHandle).name : '') +
-          '"?\n\nAs cifras continuam na pasta e na biblioteca, mas só abrirão depois de escolher a pasta de novo.')) {
-          await forgetLibraryFolder();
-          closeModal();
+      } else if (action === 'folder-forget-banco') {
+        const ok = await askConfirm({
+          title: 'Esquecer a pasta do banco?',
+          message: 'O app deixa de lembrar a pasta do banco. As cifras que vieram dela somem da lista, mas os arquivos continuam no tablet. Nada é apagado.',
+          ok: 'Esquecer pasta',
+          danger: true
+        });
+        if (ok) {
+          const count = await forgetFolderSongs();
+          await forgetRootFolder('bank');
+          openFolderModal();
           render();
-          toast('Pasta esquecida. Escolha de novo quando quiser.');
+          toast(count ? count + ' cifra(s) da pasta removida(s) da lista.' : 'Pasta esquecida.');
+        }
+      } else if (action === 'folder-forget-geral') {
+        const ok = await askConfirm({
+          title: 'Esquecer a pasta geral?',
+          message: 'O app deixa de lembrar a pasta geral. Os arquivos continuam no dispositivo. Nada é apagado.',
+          ok: 'Esquecer pasta',
+          danger: true
+        });
+        if (ok) {
+          await forgetRootFolder('general');
+          openFolderModal();
+          render();
+          toast('Pasta geral esquecida.');
         }
       } else if (action === 'folder-import') {
         const input = $('#folderInput') || $('#fileInput');
@@ -4828,11 +4914,11 @@ async function init() {
   // Revincula a pasta escolhida e relê os arquivos que estiverem nela.
   try {
     await restoreDirHandle();
-    if (dirHandle) {
+    if (bankHandle) {
       await loadSearchIndex();
       render();
       refreshSearchIndexInBackground().catch((err) => console.warn('Reindexação falhou', err));
-    } else if (pendingDirHandle) {
+    } else if (pendingBankHandle) {
       toast('Toque em Pasta das cifras para liberar o acesso.');
     }
   } catch (err) {
