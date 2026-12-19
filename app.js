@@ -47,13 +47,15 @@ let sortMode = 'name';
 let openList = null;
 let editingList = null;
 let currentFolderPath = '';
-let folderEntriesCache = { path: null, folders: [], files: [] };
+let activeArea = 'bank';
+let folderEntriesCache = { path: null, area: 'bank', folders: [], files: [] };
 
 function exposeState() {
   window.__state = {
     get view() { return view; },
     get q() { return q; },
     get currentFolderPath() { return currentFolderPath; },
+    get activeArea() { return activeArea; },
     get queue() { return queue.slice(); },
     get qi() { return qi; },
     get queueSource() { return queueSource; },
@@ -62,6 +64,7 @@ function exposeState() {
   };
   window.__actions = {
     pickLibraryFolder, pickRootFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath,
+    getDirHandleForAreaPath, readAreaEntries, openAreaFolder, setActiveArea,
     renderLibrary, loadSearchIndex, refreshSearchIndexInBackground,
     rootHandle: (area) => rootHandle(area),
     songsSnapshot: () => songs.map((s) => ({ id: s.id, rootKey: s.rootKey || (s.folderPath ? 'bank' : null), originId: s.originId || s.id, folderPath: s.folderPath || '' })),
@@ -71,6 +74,7 @@ function exposeState() {
   window.queue = queue.slice();
   window.queueSource = queueSource;
   window.currentFolderPath = currentFolderPath;
+  window.activeArea = activeArea;
   window.q = q;
   window.searchIndex = searchIndex;
   window.__preload = {
@@ -160,8 +164,8 @@ function parentFolderPath(path) {
   return idx < 0 ? '' : clean.slice(0, idx);
 }
 
-async function getDirHandleForPath(path) {
-  let handle = bankHandle;
+async function getDirHandleForAreaPath(area, path) {
+  let handle = rootHandle(area);
   if (!handle) return null;
   const clean = String(path || '').replace(/^\/+|\/+$/g, '');
   if (!clean) return handle;
@@ -171,17 +175,38 @@ async function getDirHandleForPath(path) {
   return handle;
 }
 
-async function readFolderEntriesForPath(path) {
+async function getDirHandleForPath(path) {
+  return getDirHandleForAreaPath('bank', path);
+}
+
+async function readAreaEntries(area, path) {
   const current = String(path || '').replace(/^\/+|\/+$/g, '');
-  if (!bankHandle) {
-    const files = songs.filter((song) => !song.missing).sort((a, b) => naturalNameCompare(a.name || a.file, b.name || b.file));
-    folderEntriesCache = { path: current, folders: [], files };
+  const root = rootHandle(area);
+  if (!root) {
+    if (area === 'bank') {
+      const files = songs.filter((song) => !song.missing && (song.rootKey || 'bank') !== 'general')
+        .sort((a, b) => naturalNameCompare(a.name || a.file, b.name || b.file));
+      folderEntriesCache = { path: current, area, folders: [], files };
+      return folderEntriesCache;
+    }
+    folderEntriesCache = { path: current, area, folders: [], files: [] };
     return folderEntriesCache;
   }
-  const handle = await getDirHandleForPath(current);
+  const handle = await getDirHandleForAreaPath(area, current);
   if (!handle) return { folders: [], files: [] };
   const folders = [];
   const files = [];
+  if (area === 'general' && !current) {
+    // Raiz da geral: somente diretórios de primeiro nível como repertórios.
+    const repertoires = [];
+    for await (const entry of handle.values()) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.kind === 'directory') repertoires.push({ name: entry.name, path: entry.name, isRepertoire: true });
+    }
+    repertoires.sort((a, b) => naturalNameCompare(a.name, b.name));
+    folderEntriesCache = { path: current, area, folders: [], files: repertoires };
+    return folderEntriesCache;
+  }
   for await (const entry of handle.values()) {
     if (entry.name.startsWith('.')) continue;
     if (entry.kind === 'directory') {
@@ -193,13 +218,13 @@ async function readFolderEntriesForPath(path) {
     const type = fileType(entry.name);
     if (!type) continue;
     const filePath = current ? current + '/' + entry.name : entry.name;
-    let song = songs.find((item) => item.folderPath === filePath);
+    let song = songs.find((item) => item.folderPath === filePath && (item.rootKey || 'bank') === area);
     if (!song) {
       const id = uid();
       song = {
         id, name: entry.name.replace(/\.[^.]+$/, ''), file: entry.name,
         type, size: 0, addedAt: Date.now(), fav: false, artist: '', key: '', tags: [],
-        text: '', folderPath: filePath
+        text: '', folderPath: filePath, rootKey: area
       };
       songs.push(song);
       mem.songs.set(id, song);
@@ -208,22 +233,41 @@ async function readFolderEntriesForPath(path) {
     } else {
       song.missing = false;
       song.file = entry.name;
+      song.rootKey = area;
     }
     files.push(song);
   }
   folders.sort((a, b) => naturalNameCompare(a.name, b.name));
   files.sort((a, b) => naturalNameCompare(a.file || a.name, b.file || b.name));
-  folderEntriesCache = { path: current, folders, files };
+  folderEntriesCache = { path: current, area, folders, files };
   return folderEntriesCache;
 }
 
-function openFolder(path) {
+async function readFolderEntriesForPath(path) {
+  return readAreaEntries('bank', path);
+}
+
+function openAreaFolder(area, path) {
   const next = String(path || '').replace(/^\/+|\/+$/g, '');
-  if (currentFolderPath && next && !(next === currentFolderPath || next.startsWith(currentFolderPath + '/') || currentFolderPath.startsWith(next + '/'))) {
-    // allow jumping to any known path under root
+  if (area !== 'bank' && area !== 'general') return Promise.resolve();
+  activeArea = area;
+  // validate relative path stays within area (no .. / absolute)
+  if (next.split('/').some((p) => p === '..' || p === '.')) {
+    currentFolderPath = '';
+  } else {
+    currentFolderPath = next;
   }
-  currentFolderPath = next;
   render();
+  saveSession();
+  return Promise.resolve();
+}
+
+function setActiveArea(area) {
+  return openAreaFolder(area, '');
+}
+
+function openFolder(path) {
+  return openAreaFolder(activeArea, path);
 }
 
 function openFromFolder(song, folderFiles) {
@@ -231,6 +275,12 @@ function openFromFolder(song, folderFiles) {
   qi = Math.max(0, queue.indexOf(song.id));
   queueSource = 'folder';
   openViewer();
+}
+
+// Forward-looking stub: full repertoire-queue behavior is owned by Task 7.
+// Exists so open-song in general never throws on a missing symbol.
+function openFromRepertoire(song, folderFiles) {
+  return openFromFolder(song, folderFiles);
 }
 
 function openFromSearch(song) {
@@ -487,6 +537,11 @@ function handlePopState() {
   if (!hadLayers && target === 'root') {
     if (currentFolderPath) {
       openFolder(parentFolderPath(currentFolderPath));
+      pushNav('root', { view });
+      return;
+    }
+    if (activeArea === 'general') {
+      setActiveArea('bank');
       pushNav('root', { view });
       return;
     }
@@ -2330,45 +2385,62 @@ async function renderLibrary() {
   }
   const tags = Array.from(new Set(songs.flatMap((song) => song.tags || [])))
     .sort((a, b) => a.localeCompare(b, 'pt', { sensitivity: 'base' }));
-  const folderName = bankHandle ? bankHandle.name : (pendingBankHandle ? pendingBankHandle.name : '');
+  const area = activeArea === 'general' ? 'general' : 'bank';
+  const activeHandle = rootHandle(area);
+  const pending = area === 'general' ? pendingGeneralHandle : pendingBankHandle;
+  const folderName = activeHandle ? activeHandle.name : (pending ? pending.name : '');
+  const rootLabel = (area === 'general' ? 'Geral' : 'Banco') + (folderName ? ': ' + folderName : '');
   const searching = norm(q).trim().length > 0 || Boolean(tag);
   const visible = filtered();
 
-  if (!bankHandle) {
+  const areaSwitch = `
+    <div class="chips" style="margin-bottom:8px">
+      <button class="chip ${area === 'bank' ? 'on' : ''}" data-act="switch-area" data-area="bank">Banco</button>
+      <button class="chip ${area === 'general' ? 'on' : ''}" data-act="switch-area" data-area="general">Geral</button>
+    </div>`;
+
+  if (!activeHandle) {
+    const pickAct = area === 'general' ? 'open-general-folder' : 'open-folder';
+    const pickLabel = area === 'general' ? 'Pasta geral' : 'Pasta das cifras';
     $('#main').innerHTML = `
+      ${areaSwitch}
       <div class="bar">
-        <button class="primary" data-act="open-folder">
+        <button class="primary" data-act="${pickAct}">
           <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-          Pasta das cifras
+          ${pickLabel}
         </button>
-        <button data-act="import">
+        ${area === 'bank' ? `<button data-act="import">
           <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
           Importar arquivos
-        </button>
+        </button>` : ''}
       </div>
       <p class="hint folder-line">${folderName
-        ? `Pasta: <strong>${esc(folderName)}</strong> · acesso precisa ser liberado`
-        : 'Escolha a pasta do cartão SD para usar as pastas como repertórios. Sem isso, os arquivos importados ficam nesta biblioteca local.'}</p>
-      ${songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
+        ? `${esc(rootLabel)} · acesso precisa ser liberado`
+        : (area === 'general'
+          ? 'Escolha a pasta geral onde os repertórios (subpastas) ficam guardados.'
+          : 'Escolha a pasta do cartão SD para usar as pastas como repertórios. Sem isso, os arquivos importados ficam nesta biblioteca local.')}</p>
+      ${area === 'bank' && songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
         <button class="chip ${tag === tagName ? 'on' : ''}" data-tag="${esc(tagName)}">${esc(tagName)}</button>
       `).join('')}</div>` : ''}
-      ${visible.length
+      ${area === 'bank' && visible.length
         ? visible.map(songRow).join('')
-        : `<div class="empty">${songs.length
+        : (area === 'bank' ? `<div class="empty">${songs.length
           ? 'Nada encontrado com essa busca ou etiqueta.'
-          : '<strong>Sua biblioteca está vazia.</strong><br>Escolha a pasta onde já estão as cifras.<br><br><button class="primary" data-act="open-folder">Escolher a pasta</button>'}</div>`}
+          : '<strong>Sua biblioteca está vazia.</strong><br>Escolha a pasta onde já estão as cifras.<br><br><button class="primary" data-act="open-folder">Escolher a pasta</button>'}</div>` : '<div class="empty">Nenhuma pasta geral escolhida.</div>')}
     `;
     return;
   }
 
-  // Busca global
+  // Busca global (desligada da navegação; mantém comportamento do banco)
   if (searching) {
     $('#main').innerHTML = `
+      ${areaSwitch}
       <div class="bar">
-        <button data-act="open-folder">Trocar pasta</button>
-        <button data-act="import">Importar arquivos</button>
+        ${area === 'bank'
+          ? '<button data-act="open-folder">Trocar pasta</button><button data-act="import">Importar arquivos</button>'
+          : '<button data-act="open-general-folder">Trocar pasta</button>'}
       </div>
-      <p class="hint folder-line">Pasta: <strong>${esc(folderName)}</strong> · busca em toda a pasta</p>
+      <p class="hint folder-line">${esc(rootLabel)} · busca em toda a pasta</p>
       <div class="chips">${['★', ...tags].map((tagName) => `
         <button class="chip ${tag === tagName ? 'on' : ''}" data-tag="${esc(tagName)}">${esc(tagName)}</button>
       `).join('')}</div>
@@ -2379,41 +2451,76 @@ async function renderLibrary() {
     return;
   }
 
-  const entries = await readFolderEntriesForPath(currentFolderPath);
+  const entries = await readAreaEntries(area, currentFolderPath);
   if (renderToken !== renderLibrary._token) return;
   const breadcrumbs = [];
   const parts = currentFolderPath ? currentFolderPath.split('/').filter(Boolean) : [];
   let acc = '';
-  breadcrumbs.push(`<button class="crumb" data-act="enter-folder" data-path="">${esc(folderName || 'Pasta')}</button>`);
+  breadcrumbs.push(`<button class="crumb" data-act="enter-folder" data-path="">${esc(rootLabel || 'Pasta')}</button>`);
   for (const part of parts) {
     acc = acc ? acc + '/' + part : part;
     breadcrumbs.push(`<span class="crumb-sep">/</span><button class="crumb" data-act="enter-folder" data-path="${esc(acc)}">${esc(part)}</button>`);
   }
 
+  const isGeneralRoot = area === 'general' && !currentFolderPath;
   const folderRows = entries.folders.map((folder) => `
     <button class="row folder-row" data-act="enter-folder" data-path="${esc(folder.path)}">
       <span class="folder-icon" aria-hidden="true">
         <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
       </span>
       <span class="main"><span class="name">${esc(folder.name)}</span><span class="sub">Pasta</span></span>
-    </button>
-  `).join('');
+    </button>`).join('');
 
-  const fileRows = entries.files.map((song) => songRow(song, { openAct: 'open-song' })).join('');
+  const repertoireRows = isGeneralRoot
+    ? entries.files.filter((item) => item && item.isRepertoire).map((rep) => `
+    <button class="row folder-row" data-act="open-repertoire" data-path="${esc(rep.path)}">
+      <span class="folder-icon" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+      </span>
+      <span class="main"><span class="name">${esc(rep.name)}</span><span class="sub">Repertório</span></span>
+    </button>`).join('')
+    : '';
+
+  const fileRows = isGeneralRoot
+    ? ''
+    : entries.files.map((song) => songRow(song, { openAct: 'open-song' })).join('');
+
+  let bar = '';
+  if (area === 'general') {
+    if (!currentFolderPath) {
+      bar = `
+      <div class="bar">
+        <button data-act="new-repertoire">Novo repertório</button>
+        <button data-act="open-general-folder">Trocar pasta</button>
+      </div>`;
+    } else {
+      bar = `
+      <div class="bar">
+        <button data-act="add-song">Adicionar cifra</button>
+        <button data-act="export-folder" ${entries.files.length ? '' : 'disabled'}>Exportar</button>
+        <button data-act="up-folder" aria-label="Subir uma pasta">↑ Subir</button>
+        <button data-act="delete-repertoire" class="danger">Excluir repertório</button>
+      </div>`;
+    }
+  } else {
+    bar = `
+      <div class="bar">
+        ${currentFolderPath ? `<button data-act="up-folder" aria-label="Subir uma pasta">↑ Subir</button>` : ''}
+        <button data-act="open-folder">Trocar pasta</button>
+        <button data-act="import">Importar arquivos</button>
+        <button data-act="export-folder" ${entries.files.length ? '' : 'disabled'}>Exportar</button>
+      </div>`;
+  }
 
   $('#main').innerHTML = `
-    <div class="bar">
-      ${currentFolderPath ? `<button data-act="up-folder" aria-label="Subir uma pasta">↑ Subir</button>` : ''}
-      <button data-act="open-folder">Trocar pasta</button>
-      <button data-act="import">Importar arquivos</button>
-      <button data-act="export-folder" ${entries.files.length ? '' : 'disabled'}>Exportar</button>
-    </div>
+    ${areaSwitch}
+    ${bar}
     <p class="hint folder-line breadcrumbs">${breadcrumbs.join('')}</p>
-    ${!currentFolderPath && songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
+    ${area === 'bank' && !currentFolderPath && songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
       <button class="chip ${tag === tagName ? 'on' : ''}" data-tag="${esc(tagName)}">${esc(tagName)}</button>
     `).join('')}</div>` : ''}
-    ${folderRows}${fileRows}
-    ${!folderRows && !fileRows ? '<div class="empty">Esta pasta não tem cifras compatíveis. Use subpastas ou importe arquivos.</div>' : ''}
+    ${folderRows}${repertoireRows}${fileRows}
+    ${!folderRows && !repertoireRows && !fileRows ? (isGeneralRoot ? '<div class="empty">Nenhum repertório ainda. Use "Novo repertório" para criar uma pasta.</div>' : '<div class="empty">Esta pasta não tem cifras compatíveis. Use subpastas ou importe arquivos.</div>') : ''}
   `;
 }
 renderLibrary._token = 0;
@@ -3191,9 +3298,9 @@ async function buildListPdf(list, onProgress) {
 
 async function songsForFolderExport() {
   const current = String(currentFolderPath || '').replace(/^\/+|\/+$/g, '');
-  const { files } = await readFolderEntriesForPath(current);
+  const { files } = await readAreaEntries(activeArea, current);
   return files.map((song) => {
-    const existing = songs.find((item) => item.folderPath === song.folderPath);
+    const existing = songs.find((item) => item.folderPath === song.folderPath && (item.rootKey || 'bank') === (song.rootKey || activeArea));
     if (existing) {
       if (!existing.name) existing.name = song.name;
       return existing;
@@ -3208,9 +3315,10 @@ async function songsForFolderExport() {
 }
 
 async function openFolderExportModal() {
-  if (!bankHandle) { toast('Escolha a pasta das cifras primeiro.'); return; }
+  const areaHandle = rootHandle(activeArea);
+  if (!areaHandle) { toast(activeArea === 'general' ? 'Escolha a pasta geral primeiro.' : 'Escolha a pasta das cifras primeiro.'); return; }
   const files = await songsForFolderExport();
-  const list = { id: '__folder__', name: currentFolderPath ? currentFolderPath.split('/').pop() : (bankHandle.name || 'Pasta'), items: files.map((s) => s.id) };
+  const list = { id: '__folder__', name: currentFolderPath ? currentFolderPath.split('/').pop() : (areaHandle.name || 'Pasta'), items: files.map((s) => s.id) };
   window.__folderExportList = list;
   const exportableZip = files.filter((song) => !song.missing);
   const exportablePdf = files.filter((song) => song && (song.type === 'pdf' || song.type === 'image'));
@@ -4352,6 +4460,7 @@ function bindEvents() {
           const ok = await pickLibraryFolder();
           if (ok) {
             closeModal();
+            activeArea = 'bank';
             currentFolderPath = '';
             await loadSearchIndex();
             await renderLibrary();
@@ -4362,6 +4471,28 @@ function bindEvents() {
           }
           break;
         }
+        case 'open-general-folder': {
+          const ok = await pickRootFolder('general');
+          if (ok) {
+            activeArea = 'general';
+            currentFolderPath = '';
+            render();
+            saveSession();
+          } else {
+            toast('Não foi possível abrir a pasta geral.', 'error');
+          }
+          break;
+        }
+        case 'switch-area': {
+          const area = element.dataset.area === 'general' ? 'general' : 'bank';
+          await setActiveArea(area);
+          break;
+        }
+        case 'open-repertoire': {
+          const path = element.dataset.path || '';
+          await openAreaFolder('general', path);
+          break;
+        }
         case 'fav':
           if (song) await toggleFav(song);
           break;
@@ -4370,9 +4501,13 @@ function bindEvents() {
           break;
         case 'open-song': {
           if (!song) break;
-          const files = (folderEntriesCache.path === currentFolderPath ? folderEntriesCache.files : []).filter(Boolean);
-          if (files.length && files.some((item) => item.id === song.id)) openFromFolder(song, files);
-          else openFromLibrary(song);
+          const files = (folderEntriesCache.path === currentFolderPath && folderEntriesCache.area === activeArea ? folderEntriesCache.files : []).filter(Boolean);
+          if (files.length && files.some((item) => item.id === song.id)) {
+            if (activeArea === 'general') openFromRepertoire(song, files);
+            else openFromFolder(song, files);
+          } else {
+            openFromLibrary(song);
+          }
           break;
         }
         case 'open-search':

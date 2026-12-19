@@ -140,6 +140,28 @@ class TwoRootsHarnessTest(unittest.TestCase):
         finally:
             app.stop()
 
+    def test_navegacao_por_area(self):
+        app = BrowserApp(); app.start()
+        try:
+            app.mock_folders([("Domingo/01 - A.pdf", b"%PDF-a", "application/pdf")], ["Domingo"],
+                             [("Ensaio/01 - B.pdf", b"%PDF-b", "application/pdf")], ["Ensaio"])
+            app.open("/index_mock.html")
+            # Real control is #folderBtn (data-act="open-folder" is not present in the initial UI).
+            app.page.find_element(By.ID, 'folderBtn').click()
+            app.page.find_element(By.CSS_SELECTOR, '[data-act="folder-pick-banco"]').click()
+            WebDriverWait(app.page, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-act="folder-pick-geral"]'))
+            app.page.find_element(By.CSS_SELECTOR, '[data-act="folder-pick-geral"]').click()
+            app.page.find_element(By.CSS_SELECTOR, '[data-act="cancel-export"]').click()
+            WebDriverWait(app.page, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-act="switch-area"][data-area="general"]'))
+            app.page.find_element(By.CSS_SELECTOR, '[data-act="switch-area"][data-area="general"]').click()
+            WebDriverWait(app.page, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-act="open-repertoire"][data-path="Ensaio"]'))
+            self.assertEqual(app.page.execute_script("return window.__state.activeArea"), "general")
+            app.page.find_element(By.CSS_SELECTOR, '[data-act="open-repertoire"][data-path="Ensaio"]').click()
+            WebDriverWait(app.page, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-act="add-song"]'))
+            self.assertEqual(app.page.execute_script("return window.__state.currentFolderPath"), "Ensaio")
+        finally:
+            app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
