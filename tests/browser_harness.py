@@ -91,31 +91,48 @@ class BrowserApp:
             if self._tmp and self._tmp.exists():
                 shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def mock_folder(self, files=(), folders=()):
-        # files: list of (path, bytes_content, mime)
+    def mock_folders(self, bank_files=(), bank_folders=(), general_files=(), general_folders=()):
+        # files: list of (path, bytes_content, mime), por raiz
         self._sync_files()
-        manifest = []
-        for path, content, mime in files:
-            data = list(content if isinstance(content, (bytes, bytearray)) else content.encode("utf-8"))
-            manifest.append({"path": path, "bytes": data, "mime": mime})
-        payload = {"files": manifest, "folders": list(folders)}
+
+        def manifest(files):
+            result = []
+            for path, content, mime in files:
+                data = list(content if isinstance(content, (bytes, bytearray)) else content.encode("utf-8"))
+                result.append({"path": path, "bytes": data, "mime": mime})
+            return result
+
+        payload = {
+            "roots": {
+                "bank": {"files": manifest(bank_files), "folders": list(bank_folders)},
+                "general": {"files": manifest(general_files), "folders": list(general_folders)},
+            }
+        }
         html = (self._tmp / "index.html").read_text()
         mock = """
 <script>
 (() => {
   const payload = %s;
   function normPath(p){ return String(p||'').replace(/\\\\/g,'/').replace(/^\\/+|\\/+$/g,''); }
-  const files = new Map();
-  const dirs = new Set(['']);
-  for (const f of payload.folders || []) dirs.add(normPath(f));
-  for (const f of payload.files || []) {
-    const path = normPath(f.path);
-    files.set(path, { bytes: new Uint8Array(f.bytes), mime: f.mime || 'application/octet-stream', mtime: Date.now() });
-    const parts = path.split('/');
-    let cur = '';
-    for (let i=0;i<parts.length-1;i++){ cur = cur ? cur + '/' + parts[i] : parts[i]; dirs.add(cur); }
+  function rootName(root){ return root === 'general' ? 'Geral' : 'Banco'; }
+  const filesByRoot = { bank: new Map(), general: new Map() };
+  const dirsByRoot = { bank: new Set(['']), general: new Set(['']) };
+  for (const root of ['bank', 'general']) {
+    const spec = payload.roots[root] || {};
+    const files = filesByRoot[root];
+    const dirs = dirsByRoot[root];
+    for (const f of spec.folders || []) dirs.add(normPath(f));
+    for (const f of spec.files || []) {
+      const path = normPath(f.path);
+      files.set(path, { bytes: new Uint8Array(f.bytes), mime: f.mime || 'application/octet-stream', mtime: Date.now() });
+      const parts = path.split('/');
+      let cur = '';
+      for (let i=0;i<parts.length-1;i++){ cur = cur ? cur + '/' + parts[i] : parts[i]; dirs.add(cur); }
+    }
   }
-  function makeFileHandle(path){
+  function makeFileHandle(path, root){
+    root = root || 'bank';
+    const files = filesByRoot[root];
     const entry = () => files.get(normPath(path));
     return {
       kind: 'file', name: normPath(path).split('/').pop(),
@@ -143,14 +160,17 @@ class BrowserApp:
       },
       async queryPermission(){ return 'granted'; },
       async requestPermission(){ return 'granted'; },
-      async isSameEntry(other){ return other && other.__path === normPath(path); },
-      __path: normPath(path)
+      async isSameEntry(other){ return other && other.__root === root && other.__path === normPath(path); },
+      __path: normPath(path), __root: root
     };
   }
-  function makeDirHandle(path=''){
+  function makeDirHandle(path='', root){
+    root = root || 'bank';
     path = normPath(path);
+    const files = filesByRoot[root];
+    const dirs = dirsByRoot[root];
     return {
-      kind: 'directory', name: path ? path.split('/').pop() : 'Cifras',
+      kind: 'directory', name: path ? path.split('/').pop() : rootName(root),
       async *values(){
         const prefix = path ? path + '/' : '';
         const seen = new Set();
@@ -160,14 +180,14 @@ class BrowserApp:
           const rest = dir.slice(prefix.length);
           if (!rest || rest.includes('/')) continue;
           if (seen.has('d:'+rest)) continue; seen.add('d:'+rest);
-          yield makeDirHandle(dir);
+          yield makeDirHandle(dir, root);
         }
         for (const f of files.keys()) {
           if (!f.startsWith(prefix)) continue;
           const rest = f.slice(prefix.length);
           if (!rest || rest.includes('/')) continue;
           if (seen.has('f:'+rest)) continue; seen.add('f:'+rest);
-          yield makeFileHandle(f);
+          yield makeFileHandle(f, root);
         }
       },
       async getDirectoryHandle(name, opts){
@@ -175,7 +195,7 @@ class BrowserApp:
         if (!dirs.has(child)) {
           if (opts && opts.create) dirs.add(child); else throw Object.assign(new Error('NotFound'), {name:'NotFoundError'});
         }
-        return makeDirHandle(child);
+        return makeDirHandle(child, root);
       },
       async getFileHandle(name, opts){
         const child = normPath(path ? path + '/' + name : name);
@@ -183,17 +203,23 @@ class BrowserApp:
           if (opts && opts.create) files.set(child, { bytes: new Uint8Array(), mime: 'application/octet-stream', mtime: Date.now() });
           else throw Object.assign(new Error('NotFound'), {name:'NotFoundError'});
         }
-        return makeFileHandle(child);
+        return makeFileHandle(child, root);
       },
       async removeEntry(name){ files.delete(normPath(path ? path + '/' + name : name)); dirs.delete(normPath(path ? path + '/' + name : name)); },
       async queryPermission(){ return 'granted'; },
       async requestPermission(){ return 'granted'; },
-      async isSameEntry(other){ return other && other.__path === path; },
-      __path: path
+      async isSameEntry(other){ return other && other.__root === root && other.__path === path; },
+      __path: path, __root: root
     };
   }
-  window.__testFiles = files;
-  window.showDirectoryPicker = async () => makeDirHandle('');
+  window.__testFilesByRoot = filesByRoot;
+  window.__testDirsByRoot = dirsByRoot;
+  window.__testFiles = filesByRoot.bank;
+  window.showDirectoryPicker = async (options) => {
+    const id = options && options.id;
+    const root = id === 'cifras-geral' ? 'general' : 'bank';
+    return makeDirHandle('', root);
+  };
 })();
 </script>
 """ % (json.dumps(payload),)
@@ -201,6 +227,10 @@ class BrowserApp:
         (self._tmp / "index_mock.html").write_text(html)
         self.open("/index_mock.html", sync=False)
         return self
+
+    def mock_folder(self, files=(), folders=()):
+        # wrapper legado: tudo no banco
+        return self.mock_folders(files, folders)
 
     def inject_index(self, index_obj):
         data = json.dumps(index_obj, ensure_ascii=False).encode('utf-8')
@@ -214,14 +244,35 @@ class BrowserApp:
         # page must already be opened with mock
         self.page.execute_script(script, list(data))
 
-    def read_mock_file(self, path):
+    def write_mock_file(self, path, content, root='bank'):
+        data = list(content if isinstance(content, (bytes, bytearray)) else content.encode("utf-8"))
+        self.page.execute_script(r"""
+          (function(payload){
+            const root = payload.root || 'bank';
+            const store = window.__testFilesByRoot && window.__testFilesByRoot[root];
+            if (!store) throw new Error('RootNotFound: ' + root);
+            const p = String(payload.path||'').replace(/\\/g,'/').replace(/^\/+|\/+$/g,'');
+            const e = store.get(p) || { mime: 'application/octet-stream' };
+            store.set(p, { bytes: new Uint8Array(payload.bytes), mime: e.mime, mtime: Date.now() });
+            const parts = p.split('/');
+            let cur = '';
+            for (let i=0;i<parts.length-1;i++){
+              cur = cur ? cur + '/' + parts[i] : parts[i];
+              window.__testDirsByRoot[root].add(cur);
+            }
+          })(arguments[0]);
+        """, {"path": path, "root": root, "bytes": data})
+
+    def read_mock_file(self, path, root='bank'):
         # read from mock fs via browser
         b = self.page.execute_script(r"""
           const p = String(arguments[0]||'').replace(/^\/+|\/+$/g,'');
-          const e = window.__testFiles.get(p);
+          const root = arguments[1] || 'bank';
+          const store = window.__testFilesByRoot && window.__testFilesByRoot[root];
+          const e = store ? store.get(p) : null;
           if (!e) return null;
           return Array.from(e.bytes);
-        """, path)
+        """, path, root)
         if b is None:
             return None
         return bytes(b)
