@@ -11,6 +11,10 @@
 
 ## O que mudou nesta etapa
 
+- **Pasta = repertório.** A pasta do cartão SD é a fonte da verdade: entrar numa pasta mostra os arquivos diretos daquela pasta em ordem natural de nome. Subpastas viram sub-repertórios.
+- **Busca completa com índice.** O app carrega `.cifras-indice.json` da raiz da pasta para buscar por nome, artista, tom, etiquetas e texto. O índice é atualizado em segundo plano quando a pasta é aberta.
+- **Sem editor de anotações no app.** Anotar é feito no Samsung Notes, no arquivo original da pasta.
+- **Exportar pasta.** A pasta atual pode ser exportada em ZIP (arquivos originais) ou PDF único.
 - **Dropbox desativado e removido.** O SDK, o `config.js` e todo o código de nuvem
   saíram do app. Não há mais login, sincronização, `_cifras-meta.json` nem cache
   relacionado ao Dropbox.

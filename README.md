@@ -1,8 +1,8 @@
 # Sistema de Cifras
 
-Protótipo de biblioteca de cifras offline para igreja. Roda no navegador (tablet Android e iPhone), lê as cifras direto de uma pasta escolhida no aparelho e não precisa de servidor.
+Biblioteca de cifras offline para igreja. Roda no navegador (tablet Android e iPhone), lê as cifras direto de uma pasta escolhida no aparelho e não precisa de servidor.
 
-Esta é a versão corrigida do protótipo descrito em `Sistema de Cifras o que foi feito e plano do OneDrive.md`.
+O modelo atual usa a **pasta do cartão SD como repertório**: cada pasta vira um repertório, com busca por nome/metadados/texto e visualização rápida.
 
 ## O que já funciona
 
