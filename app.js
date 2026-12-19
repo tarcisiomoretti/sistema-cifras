@@ -3488,6 +3488,59 @@ async function buildListPdf(list, onProgress) {
   };
 }
 
+async function songsForFolderExport() {
+  const current = String(currentFolderPath || '').replace(/^\/+|\/+$/g, '');
+  const { files } = await readFolderEntriesForPath(current);
+  return files.map((song) => {
+    const existing = songs.find((item) => item.folderPath === song.folderPath);
+    if (existing) {
+      if (!existing.name) existing.name = song.name;
+      return existing;
+    }
+    song.id = song.id || uid();
+    songs.push(song);
+    mem.songs.set(song.id, song);
+    mem.texts.set(song.id, '');
+    buildHay(song);
+    return song;
+  });
+}
+
+async function openFolderExportModal() {
+  if (!dirHandle) { toast('Escolha a pasta das cifras primeiro.'); return; }
+  const files = await songsForFolderExport();
+  const list = { id: '__folder__', name: currentFolderPath ? currentFolderPath.split('/').pop() : (dirHandle.name || 'Pasta'), items: files.map((s) => s.id) };
+  window.__folderExportList = list;
+  const exportableZip = files.filter((song) => !song.missing);
+  const exportablePdf = files.filter((song) => song && (song.type === 'pdf' || song.type === 'image'));
+  const otherSongs = files.filter((song) => song && song.type !== 'pdf' && song.type !== 'image');
+  $('#modalBody').innerHTML = `
+    <h2 id="modalTitle">Exportar pasta</h2>
+    <p class="muted" style="margin:0 0 10px">Exporta os arquivos desta pasta (<strong>${esc(list.name)}</strong>).</p>
+    <p class="export-info">Arquivos nesta pasta: <strong>${files.length}</strong> · prontos para o ZIP: <strong>${exportableZip.length}</strong>.</p>
+    <div class="modal-actions">
+      <button class="primary grow" data-act="export-folder-zip-download" ${exportableZip.length ? '' : 'disabled'}>⤓ Baixar ZIP</button>
+      <button data-act="export-folder-zip-share" ${exportableZip.length ? '' : 'disabled'}>Compartilhar ZIP</button>
+    </div>
+    <div class="divider"></div>
+    <p class="export-info">PDFs/imagens para juntar num PDF só: <strong>${exportablePdf.length}</strong>.</p>
+    ${otherSongs.length ? `<p class="export-info export-warn">Ficarão de fora do PDF único (${otherSongs.length}): ${esc(otherSongs.slice(0, 8).map((song) => song.name).join(', '))}${otherSongs.length > 8 ? '…' : ''}. Use o ZIP para levá-las.</p>` : ''}
+    <div class="modal-actions">
+      <button class="primary grow" data-act="export-folder-pdf-download" ${exportablePdf.length ? '' : 'disabled'}>⤓ Baixar .pdf</button>
+      <button data-act="export-folder-pdf-share" ${exportablePdf.length ? '' : 'disabled'}>Compartilhar PDF</button>
+    </div>
+    <div class="modal-actions"><button data-act="cancel-export">Cancelar</button></div>
+  `;
+  showModal();
+}
+
+async function exportCurrentFolder(format, action) {
+  const list = window.__folderExportList;
+  if (!list) { toast('Abra a exportação da pasta novamente.', 'error'); return; }
+  if (format === 'zip') return exportListZip(list, action);
+  return exportListPdf(list, action);
+}
+
 async function exportListPdf(list, action) {
   if (exporting) {
     toast('Aguarde a exportação atual terminar.', 'error');
@@ -4473,6 +4526,18 @@ function openLocateModal() {
   showModal();
 }
 
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.rel = 'noopener';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
 async function downloadCurrent() {
   const found = await fileRecordForCurrent();
   if (!found) return;
@@ -4647,7 +4712,19 @@ function bindEvents() {
           await openFolder(parentFolderPath(currentFolderPath));
           break;
         case 'export-folder':
-          toast('Exportação de pasta: use a próxima etapa (Task 6).');
+          await openFolderExportModal();
+          break;
+        case 'export-folder-zip-download':
+          await exportCurrentFolder('zip', 'download');
+          break;
+        case 'export-folder-zip-share':
+          await exportCurrentFolder('zip', 'share');
+          break;
+        case 'export-folder-pdf-download':
+          await exportCurrentFolder('pdf', 'download');
+          break;
+        case 'export-folder-pdf-share':
+          await exportCurrentFolder('pdf', 'share');
           break;
         case 'create-list':
           await createList();
@@ -4786,6 +4863,10 @@ function bindEvents() {
       } else if (action === 'export-pdf-download' || action === 'export-pdf-share') {
         const list = listById(button.dataset.list);
         if (list) await exportListPdf(list, action === 'export-pdf-download' ? 'download' : 'share');
+      } else if (action === 'export-folder-zip-download' || action === 'export-folder-zip-share') {
+        await exportCurrentFolder('zip', action === 'export-folder-zip-download' ? 'download' : 'share');
+      } else if (action === 'export-folder-pdf-download' || action === 'export-folder-pdf-share') {
+        await exportCurrentFolder('pdf', action === 'export-folder-pdf-download' ? 'download' : 'share');
       } else if (action === 'share-export') {
         await sharePendingExport();
       } else if (action === 'download-export') {

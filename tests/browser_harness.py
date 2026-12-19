@@ -28,6 +28,8 @@ class BrowserApp:
 
     def start(self):
         self._tmp = Path(tempfile.mkdtemp(prefix="cifras-test-"))
+        self.download_dir = str(self._tmp / "downloads")
+        Path(self.download_dir).mkdir(parents=True, exist_ok=True)
         self._sync_files()
         handler = partial(SimpleHTTPRequestHandler, directory=str(self._tmp))
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -42,6 +44,10 @@ class BrowserApp:
         options.set_preference("dom.serviceWorkers.enabled", False)
         options.set_preference("browser.cache.disk.enable", False)
         options.set_preference("browser.cache.memory.enable", False)
+        options.set_preference("browser.download.folderList", 2)
+        options.set_preference("browser.download.dir", self.download_dir)
+        options.set_preference("browser.helperApps.neverAsk.saveToDisk", "application/zip,application/pdf,application/octet-stream")
+        options.set_preference("pdfjs.disabled", True)
         service = Service(executable_path="/snap/bin/geckodriver")
         self._driver = webdriver.Firefox(options=options, service=service)
         self._driver.set_window_size(1280, 900)
