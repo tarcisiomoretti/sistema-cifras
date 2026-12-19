@@ -1,7 +1,6 @@
 import json
 import os
 import shutil
-import socket
 import tempfile
 import threading
 from functools import partial
@@ -14,6 +13,7 @@ from selenium.webdriver.firefox.service import Service
 
 
 ROOT = Path(__file__).resolve().parents[1]
+COPY_NAMES = ["index.html", "app.js", "styles.css", "sw.js", "manifest.webmanifest", "theme-init.js", "icons", "vendor"]
 
 
 class BrowserApp:
@@ -28,18 +28,7 @@ class BrowserApp:
 
     def start(self):
         self._tmp = Path(tempfile.mkdtemp(prefix="cifras-test-"))
-        for name in os.listdir(ROOT):
-            if name == "tests" or name.startswith('.superpowers'):
-                continue
-            src = ROOT / name
-            dst = self._tmp / name
-            try:
-                if src.is_dir():
-                    shutil.copytree(src, dst)
-                else:
-                    shutil.copy2(src, dst)
-            except Exception:
-                pass
+        self._sync_files()
         handler = partial(SimpleHTTPRequestHandler, directory=str(self._tmp))
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = self._server.server_port
@@ -50,17 +39,38 @@ class BrowserApp:
         options.add_argument("-headless")
         options.set_preference("dom.dialog_element.enabled", True)
         options.set_preference("dom.webnotifications.enabled", False)
+        options.set_preference("dom.serviceWorkers.enabled", False)
+        options.set_preference("browser.cache.disk.enable", False)
+        options.set_preference("browser.cache.memory.enable", False)
         service = Service(executable_path="/snap/bin/geckodriver")
         self._driver = webdriver.Firefox(options=options, service=service)
         self._driver.set_window_size(1280, 900)
         self.page = self._driver
         self.open()
 
+    def _sync_files(self):
+        for name in COPY_NAMES:
+            src = ROOT / name
+            dst = self._tmp / name
+            if dst.exists():
+                if dst.is_dir():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            if not src.exists():
+                continue
+            if src.is_dir():
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+
     @property
     def origin(self):
         return f"http://127.0.0.1:{self.port}"
 
-    def open(self, path="/index.html"):
+    def open(self, path="/index.html", sync=True):
+        if sync:
+            self._sync_files()
         self.page.get(self.origin + path)
         self.page.execute_script("return document.readyState")
 
@@ -77,12 +87,13 @@ class BrowserApp:
 
     def mock_folder(self, files=(), folders=()):
         # files: list of (path, bytes_content, mime)
+        self._sync_files()
         manifest = []
         for path, content, mime in files:
             data = list(content if isinstance(content, (bytes, bytearray)) else content.encode("utf-8"))
             manifest.append({"path": path, "bytes": data, "mime": mime})
         payload = {"files": manifest, "folders": list(folders)}
-        html = (ROOT / "index.html").read_text()
+        html = (self._tmp / "index.html").read_text()
         mock = """
 <script>
 (() => {
@@ -93,7 +104,7 @@ class BrowserApp:
   for (const f of payload.folders || []) dirs.add(normPath(f));
   for (const f of payload.files || []) {
     const path = normPath(f.path);
-    files.set(path, { bytes: new Uint8Array(f.bytes), mime: f.mime || 'application/octet-stream' });
+    files.set(path, { bytes: new Uint8Array(f.bytes), mime: f.mime || 'application/octet-stream', mtime: Date.now() });
     const parts = path.split('/');
     let cur = '';
     for (let i=0;i<parts.length-1;i++){ cur = cur ? cur + '/' + parts[i] : parts[i]; dirs.add(cur); }
@@ -104,7 +115,7 @@ class BrowserApp:
       kind: 'file', name: normPath(path).split('/').pop(),
       async getFile(){
         const e = entry(); if(!e) throw Object.assign(new Error('NotFound'), {name:'NotFoundError'});
-        return new File([e.bytes], this.name, { type: e.mime, lastModified: Date.now() });
+        return new File([e.bytes], this.name, { type: e.mime, lastModified: e.mtime || Date.now() });
       },
       async createWritable(){
         return {
@@ -118,8 +129,8 @@ class BrowserApp:
               const d=data.data;
               bytes = d instanceof Blob ? new Uint8Array(await d.arrayBuffer()) : (d instanceof Uint8Array ? d : new Uint8Array(await new Response(d).arrayBuffer()));
             } else bytes = new Uint8Array(await new Response(data).arrayBuffer());
-            const e = entry() || { mime: 'application/octet-stream' };
-            files.set(normPath(path), { bytes, mime: e.mime });
+            const e = entry() || { mime: 'application/octet-stream', mtime: Date.now() };
+            files.set(normPath(path), { bytes, mime: e.mime, mtime: Date.now() });
           },
           async close(){}
         };
@@ -163,11 +174,12 @@ class BrowserApp:
       async getFileHandle(name, opts){
         const child = normPath(path ? path + '/' + name : name);
         if (!files.has(child)) {
-          if (opts && opts.create) files.set(child, { bytes: new Uint8Array(), mime: 'application/octet-stream' });
+          if (opts && opts.create) files.set(child, { bytes: new Uint8Array(), mime: 'application/octet-stream', mtime: Date.now() });
           else throw Object.assign(new Error('NotFound'), {name:'NotFoundError'});
         }
         return makeFileHandle(child);
       },
+      async removeEntry(name){ files.delete(normPath(path ? path + '/' + name : name)); dirs.delete(normPath(path ? path + '/' + name : name)); },
       async queryPermission(){ return 'granted'; },
       async requestPermission(){ return 'granted'; },
       async isSameEntry(other){ return other && other.__path === path; },
@@ -181,5 +193,5 @@ class BrowserApp:
 """ % (json.dumps(payload),)
         html = html.replace('<script src="./app.js"></script>', mock + '<script src="./app.js"></script>', 1)
         (self._tmp / "index_mock.html").write_text(html)
-        self.open("/index_mock.html")
+        self.open("/index_mock.html", sync=False)
         return self
