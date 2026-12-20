@@ -66,6 +66,7 @@ function exposeState() {
     pickLibraryFolder, pickRootFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath,
     getDirHandleForAreaPath, readAreaEntries, openAreaFolder, setActiveArea,
     createRepertoire, deleteRepertoire,
+    addSongToRepertoire, removeSongFromRepertoire, updateRepertoireCopy,
     renderLibrary, loadSearchIndex, refreshSearchIndexInBackground,
     rootHandle: (area) => rootHandle(area),
     songsSnapshot: () => songs.map((s) => ({ id: s.id, rootKey: s.rootKey || (s.folderPath ? 'bank' : null), originId: s.originId || s.id, folderPath: s.folderPath || '' })),
@@ -390,6 +391,163 @@ async function deleteRepertoire(path) {
   return { removed };
 }
 
+
+/* ---------- cópias em repertórios (pasta geral) ---------- */
+const removedCopies = new Map();
+
+function copyError(code, message) {
+  const err = new Error(message || code);
+  err.code = code;
+  return err;
+}
+
+async function getFileHandleForAreaPath(area, path) {
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  const idx = clean.lastIndexOf('/');
+  const parent = idx < 0 ? '' : clean.slice(0, idx);
+  const name = idx < 0 ? clean : clean.slice(idx + 1);
+  if (!name) return null;
+  const dir = await getDirHandleForAreaPath(area, parent);
+  if (!dir) return null;
+  try {
+    return await dir.getFileHandle(name);
+  } catch (err) {
+    return null;
+  }
+}
+
+function nextCopyName(folderEntries, desiredName) {
+  const names = new Set((folderEntries || []).map((entry) =>
+    String(typeof entry === 'string' ? entry : (entry && (entry.name || entry.file)) || '')));
+  const wanted = String(desiredName || 'cifra.pdf');
+  if (!names.has(wanted)) return wanted;
+  const dot = wanted.lastIndexOf('.');
+  const base = dot > 0 ? wanted.slice(0, dot) : wanted;
+  const ext = dot > 0 ? wanted.slice(dot) : '';
+  for (let n = 2; n < 1000; n++) {
+    const candidate = base + ' (' + n + ')' + ext;
+    if (!names.has(candidate)) return candidate;
+  }
+  throw copyError('TOO_MANY_COPIES');
+}
+
+async function writeCopyFile(dir, name, file) {
+  const handle = await dir.getFileHandle(name, { create: true });
+  const writable = await handle.createWritable();
+  await writable.write(file);
+  if (typeof writable.close === 'function') await writable.close();
+  const stored = await handle.getFile();
+  return { handle, stored };
+}
+
+function originForCopy(song) {
+  if (!song) return null;
+  if (song.rootKey === 'general' && song.originId) return songById(song.originId) || song;
+  return song;
+}
+
+async function addSongToRepertoire(songId, repertoirePath) {
+  const source = originForCopy(songById(songId));
+  if (!source) throw copyError('SOURCE_MISSING');
+  const file = await loadFile(source, { fresh: true });
+  if (!file) throw copyError('SOURCE_MISSING');
+
+  const ok = await ensureRootPermission('general');
+  if (!ok || !rootHandle('general')) throw copyError('NO_GENERAL_ROOT');
+  const clean = String(repertoirePath || '').replace(/^\/+|\/+$/g, '');
+  const dir = await getDirHandleForAreaPath('general', clean);
+  if (!dir) throw copyError('NOT_FOUND');
+
+  const entries = [];
+  for await (const entry of dir.values()) entries.push(entry);
+  const name = nextCopyName(entries, source.file || source.name || file.name);
+  const { stored } = await writeCopyFile(dir, name, file);
+  const filePath = clean ? clean + '/' + name : name;
+  const copy = {
+    id: uid(), name: source.name || name.replace(/\.[^.]+$/, ''), file: name,
+    type: source.type || fileType(name), size: stored.size,
+    addedAt: Date.now(), fav: false, artist: source.artist || '', key: source.key || '',
+    tags: Array.from(source.tags || []), text: source.text || '',
+    folderPath: filePath, rootKey: 'general', originId: source.id, source: 'repertoire',
+    storage: 'folder', missing: false,
+    copyModified: stored.lastModified, copySize: stored.size
+  };
+  buildHay(copy);
+  songs.push(copy);
+  await saveMeta(copy);
+  activeArea = 'general';
+  currentFolderPath = clean;
+  render();
+  saveSession();
+  return copy;
+}
+
+async function removeSongFromRepertoire(songId, options = {}) {
+  const copy = songById(songId) || removedCopies.get(songId);
+  if (!copy || copy.rootKey !== 'general') throw copyError('NOT_FOUND');
+  const filePath = String(copy.folderPath || '');
+  const handle = await getFileHandleForAreaPath('general', filePath);
+  let current = null;
+  try { current = handle ? await handle.getFile() : null; } catch (err) { current = null; }
+  const undoAvailable = Boolean(current &&
+    Number(copy.copySize == null ? copy.size : copy.copySize) === Number(current.size) &&
+    Number(copy.copyModified || 0) === Number(current.lastModified || 0));
+
+  if (handle && current) {
+    const idx = filePath.lastIndexOf('/');
+    const name = idx < 0 ? filePath : filePath.slice(idx + 1);
+    const parent = await getDirHandleForAreaPath('general', idx < 0 ? '' : filePath.slice(0, idx));
+    if (parent) {
+      try { await parent.removeEntry(name); } catch (err) { /* arquivo já ausente */ }
+    }
+  }
+  songs = songs.filter((item) => item.id !== copy.id);
+  try { await deleteOne('songs', copy.id); } catch (err) { /* segue */ }
+  try { mem.songs.delete(copy.id); mem.texts.delete(copy.id); mem.files.delete(copy.id); } catch (err) { /* segue */ }
+  removedCopies.set(copy.id, copy);
+
+  if (options.undo && undoAvailable) {
+    const origin = originForCopy(copy);
+    const file = origin ? await loadFile(origin, { fresh: true }) : null;
+    if (file) {
+      const idx = filePath.lastIndexOf('/');
+      const name = idx < 0 ? filePath : filePath.slice(idx + 1);
+      const parent = await getDirHandleForAreaPath('general', idx < 0 ? '' : filePath.slice(0, idx));
+      if (parent) {
+        const { stored } = await writeCopyFile(parent, name, file);
+        const restored = { ...copy, size: stored.size, copySize: stored.size, copyModified: stored.lastModified, missing: false };
+        buildHay(restored);
+        songs.push(restored);
+        await saveMeta(restored);
+        removedCopies.delete(copy.id);
+      }
+    }
+  }
+  render();
+  saveSession();
+  return { removed: true, undoAvailable };
+}
+
+async function updateRepertoireCopy(songId) {
+  const copy = songById(songId);
+  if (!copy || copy.rootKey !== 'general') throw copyError('NOT_FOUND');
+  const origin = originForCopy(copy);
+  const file = origin ? await loadFile(origin, { fresh: true }) : null;
+  if (!file) throw copyError('SOURCE_MISSING');
+  const handle = await getFileHandleForAreaPath('general', copy.folderPath);
+  if (!handle) throw copyError('NOT_FOUND');
+  const writable = await handle.createWritable();
+  await writable.write(file);
+  if (typeof writable.close === 'function') await writable.close();
+  const stored = await handle.getFile();
+  copy.size = stored.size;
+  copy.copySize = stored.size;
+  copy.copyModified = stored.lastModified;
+  copy.missing = false;
+  await saveMeta(copy);
+  render();
+  return copy;
+}
 
 function openAreaFolder(area, path) {
   const next = String(path || '').replace(/^\/+|\/+$/g, '');
@@ -2502,6 +2660,11 @@ function songRow(song, options = {}) {
       <span class="sub">${esc(subtitle(song))}</span>
     </button>
     ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
+    ${options.copy ? `
+      <button class="icon-btn" data-act="update-copy" data-song="${song.id}"
+        aria-label="Atualizar cópia de ${esc(song.name)}" title="Atualizar cópia">↻</button>
+      <button class="icon-btn danger" data-act="remove-copy" data-song="${song.id}"
+        aria-label="Remover cópia de ${esc(song.name)}" title="Remover do repertório">✕</button>` : ''}
     <button class="icon-btn" data-act="edit-song" data-song="${song.id}"
       aria-label="Editar ${esc(song.name)}" title="Editar">${dotsIcon}</button>
   </div>`;
@@ -2627,7 +2790,7 @@ async function renderLibrary() {
 
   const fileRows = isGeneralRoot
     ? ''
-    : entries.files.map((song) => songRow(song, { openAct: 'open-song' })).join('');
+    : entries.files.map((song) => songRow(song, { openAct: 'open-song', copy: area === 'general' })).join('');
 
   let bar = '';
   if (area === 'general') {
@@ -2671,6 +2834,42 @@ async function renderLibrary() {
   `;
 }
 renderLibrary._token = 0;
+
+function addSongResultsHtml(term = '') {
+  const terms = norm(term).split(/\s+/).filter(Boolean);
+  const matches = filtered()
+    .filter((song) => (song.rootKey || (song.folderPath ? 'bank' : 'local')) !== 'general')
+    .filter((song) => {
+      const source = indexedEntryFor(song);
+      const hay = source._hay || buildHay(source);
+      return terms.every((word) => hay.includes(word));
+    })
+    .slice(0, 40);
+  if (!matches.length) {
+    return '<div class="hint" style="padding:6px 4px">Nenhuma cifra encontrada.</div>';
+  }
+  return matches.map((song) => `
+    <div class="row" data-song="${song.id}">
+      <button class="primary grow" data-act="add-copy" data-song="${song.id}"
+        aria-label="Adicionar ${esc(song.name)}">
+        <span class="name">${esc(song.name || song.file)}</span>
+        <span class="sub">${esc(subtitle(song))}</span>
+      </button>
+    </div>`).join('');
+}
+
+function openAddSongModal() {
+  $('#modalBody').innerHTML = `
+    <h2 id="modalTitle">Adicionar cifra</h2>
+    <p class="hint">A cifra é copiada do banco para este repertório. O original não é alterado.</p>
+    <input id="addSongSearch" type="search" placeholder="Buscar no banco…" autocomplete="off"
+      aria-label="Buscar cifras do banco">
+    <div id="addSongResults">${addSongResultsHtml('')}</div>
+    <div class="modal-actions">
+      <button data-act="cancel-export">Fechar</button>
+    </div>`;
+  showModal();
+}
 
 function addResultsHtml(list) {
   const terms = norm(addQ[list.id] || '').split(/\s+/).filter(Boolean);
@@ -4537,6 +4736,12 @@ function bindEvents() {
     searchTimer = setTimeout(render, 120);
   });
 
+  $('#modal').addEventListener('input', (event) => {
+    if (event.target.id !== 'addSongSearch') return;
+    const box = $('#addSongResults');
+    if (box) box.innerHTML = addSongResultsHtml(event.target.value);
+  });
+
   const tabLibrary = $('#tabLibrary');
   if (tabLibrary) tabLibrary.addEventListener('click', () => { setView('lib'); });
   const tabLists = $('#tabLists');
@@ -4670,6 +4875,39 @@ function bindEvents() {
             } else {
               toast('Não foi possível excluir o repertório.', 'error');
             }
+          }
+          break;
+        }
+        case 'add-song':
+          openAddSongModal();
+          break;
+        case 'remove-copy': {
+          if (!song) break;
+          const copyId = song.id;
+          try {
+            const res = await removeSongFromRepertoire(copyId);
+            toastWithAction('Cópia removida; o original continua no banco.', 'Desfazer', async () => {
+              const undo = await removeSongFromRepertoire(copyId, { undo: true });
+              if (!undo.undoAvailable) toast('Não foi possível desfazer: a cópia foi editada fora do app.', 'error');
+            });
+          } catch (err) {
+            toast('Não foi possível remover a cópia.', 'error');
+          }
+          break;
+        }
+        case 'update-copy': {
+          if (!song) break;
+          const ok = await askConfirm({
+            title: 'Atualizar cópia?',
+            message: 'A cópia será substituída pela versão atual do banco. Suas anotações nessa cópia serão perdidas; os metadados da cifra permanecem.',
+            ok: 'Atualizar cópia'
+          });
+          if (!ok) break;
+          try {
+            await updateRepertoireCopy(song.id);
+            toast('Cópia atualizada com a versão do banco.');
+          } catch (err) {
+            toast('Não foi possível atualizar a cópia.', 'error');
           }
           break;
         }
@@ -4875,6 +5113,15 @@ function bindEvents() {
         closeModal();
       } else if (action === 'cancel-export') {
         closeModal();
+      } else if (action === 'add-copy') {
+        try {
+          await addSongToRepertoire(button.dataset.song, currentFolderPath);
+          closeModal();
+          toast('Cifra copiada para o repertório. O original continua no banco.');
+        } catch (err) {
+          const code = err && err.code;
+          toast(code === 'SOURCE_MISSING' ? 'A cifra de origem não está disponível no banco.' : 'Não foi possível copiar a cifra.', 'error');
+        }
       } else if (action === 'folder-pick-banco') {
         const ok = await pickRootFolder('bank');
         if (ok) {
