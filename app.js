@@ -64,7 +64,18 @@ function exposeState() {
     addSongToRepertoire, removeSongFromRepertoire, updateRepertoireCopy,
     renderLibrary, loadSearchIndex, refreshSearchIndexInBackground,
     rootHandle: (area) => rootHandle(area),
-    songsSnapshot: () => songs.map((s) => ({ id: s.id, rootKey: s.rootKey || (s.folderPath ? 'bank' : null), originId: s.originId || s.id, folderPath: s.folderPath || '' })),
+    loadFile: (song) => loadFile(song),
+    songsSnapshot: () => songs.map((s) => ({
+      id: s.id,
+      rootKey: s.rootKey || (s.folderPath ? 'bank' : 'local'),
+      originId: s.originId || s.id,
+      folderPath: s.folderPath || '',
+      file: s.file || '',
+      name: s.name || '',
+      type: s.type || '',
+      size: Number(s.size) || 0,
+      storage: s.storage || ''
+    })),
   };
   // Compat for tests/diagnostics (top-level let bindings aren't on window).
   window.viewerOpen = typeof viewerOpen !== 'undefined' ? viewerOpen : false;
@@ -569,10 +580,20 @@ function openFromFolder(song, folderFiles) {
   openViewer();
 }
 
-// Forward-looking stub: full repertoire-queue behavior is owned by Task 7.
-// Exists so open-song in general never throws on a missing symbol.
 function openFromRepertoire(song, folderFiles) {
-  return openFromFolder(song, folderFiles);
+  const copies = (folderFiles || [])
+    .filter((item) => item && !item.isRepertoire && !item.missing &&
+      (item.rootKey || 'bank') === 'general')
+    .slice()
+    .sort((a, b) => naturalNameCompare(a.name || a.file, b.name || b.file));
+  queue = copies.map((item) => item.id);
+  qi = queue.indexOf(song.id);
+  if (qi < 0) {
+    queue = [song.id];
+    qi = 0;
+  }
+  queueSource = 'repertoire';
+  openViewer();
 }
 
 function openFromSearch(song) {
@@ -893,6 +914,7 @@ function saveSession() {
     sortMode,
     zoom,
     invert,
+    activeArea,
     folderPath: currentFolderPath,
     viewer
   };
@@ -912,6 +934,13 @@ function applySessionUi(session) {
   if (['name', 'recent', 'artist', 'type'].includes(session.sortMode)) sortMode = session.sortMode;
   if (Number.isFinite(session.zoom)) zoom = Math.max(0.5, Math.min(3, session.zoom));
   invert = Boolean(session.invert);
+  // Sessões antigas não têm activeArea: voltam ao banco.
+  activeArea = session.activeArea === 'general' ? 'general' : 'bank';
+  const savedPath = typeof session.folderPath === 'string'
+    ? session.folderPath
+    : (typeof session.currentFolderPath === 'string' ? session.currentFolderPath : '');
+  const clean = String(savedPath).replace(/^\/+|\/+$/g, '');
+  currentFolderPath = clean.split('/').some((part) => part === '..' || part === '.') ? '' : clean;
 }
 
 async function restoreViewerSession(session) {
@@ -921,7 +950,7 @@ async function restoreViewerSession(session) {
   queue = ordered;
   qi = Math.max(0, Math.min(ordered.length - 1, Number(session.viewer.qi) || 0));
   const src = session.viewer.source;
-  queueSource = (src === 'folder' || src === 'search' || src === 'library') ? src : 'library';
+  queueSource = (src === 'folder' || src === 'repertoire' || src === 'search' || src === 'library') ? src : 'library';
   await openViewer({
     scrollTop: Number(session.viewer.scrollTop) || 0,
     scrollLeft: Number(session.viewer.scrollLeft) || 0
@@ -1546,12 +1575,20 @@ function hideFolderPath(path) {
   setHiddenPaths(list);
 }
 
-async function getFileByPath(path) {
-  if (!bankHandle || !path) return null;
+function songRootHandle(song) {
+  const key = song && song.rootKey;
+  if (key === 'general' || key === 'bank') return rootHandle(key);
+  if (key === 'local') return null; // importações ficam só no IndexedDB
+  return rootHandle('bank'); // registros antigos sem rootKey vinham do banco
+}
+
+async function getFileByPath(path, rootKey = 'bank') {
+  const root = rootHandle(rootKey === 'general' ? 'general' : 'bank');
+  if (!root || !path) return null;
   const parts = String(path).split('/').filter(Boolean);
   if (!parts.length) return null;
   try {
-    let folder = bankHandle;
+    let folder = root;
     for (let index = 0; index < parts.length - 1; index++) {
       folder = await folder.getDirectoryHandle(parts[index]);
     }
@@ -1577,14 +1614,15 @@ async function clearOriginalBackup() { return null; }
 async function moveOriginalBackup() { return null; }
 
 /* Procura pelo nome/tamanho quando o caminho guardado no backup está velho. */
-async function findFolderFileByMeta(song) {
-  if (!bankHandle || !song) return null;
+async function findFolderFileByMeta(song, rootKey = 'bank') {
+  const root = songRootHandle(song) || rootHandle(rootKey === 'general' ? 'general' : 'bank');
+  if (!root || !song) return null;
   const wantedName = song.file || String(song.folderPath || '').split('/').pop();
   if (!wantedName) return null;
   const wanted = comparableName(wantedName);
   let items;
   try {
-    items = await collectFolderFiles(bankHandle, '', 0, []);
+    items = await collectFolderFiles(root, '', 0, []);
   } catch (err) {
     return null;
   }
@@ -1608,22 +1646,20 @@ async function loadFile(song, options = {}) {
   if (!song) return null;
   const fresh = !!options.fresh;
   if (!fresh && preloadedFiles.has(song.id)) return preloadedFiles.get(song.id);
-  const hadFolder = Boolean(bankHandle);
-  if (song.folderPath && !bankHandle) {
+  const rootKey = song.rootKey === 'general' ? 'general' : 'bank';
+  let root = songRootHandle(song);
+  if (song.folderPath && !root && rootKey === 'bank') {
     // Depois de reiniciar/reinstalar, o navegador pode deixar a pasta apenas
     // com permissão "prompt". A abertura da cifra é um gesto do usuário,
     // então aproveitamos para pedir o acesso antes de dizer que sumiu.
     await restoreDirHandle();
-    if (!bankHandle && pendingBankHandle) await ensureFolderPermission();
+    if (!rootHandle('bank') && pendingBankHandle) await ensureFolderPermission();
+    root = songRootHandle(song);
   }
-  if (!hadFolder && bankHandle && song.folderPath) {
-    // A pasta acabou de ser reconectada. Não re-sincroniza toda a biblioteca
-    // automaticamente ao abrir um arquivo; use "Atualizar lista" se precisar.
-  }
-  if (song.folderPath && bankHandle) {
-    const file = await getFileByPath(song.folderPath);
+  if (song.folderPath && root) {
+    const file = await getFileByPath(song.folderPath, rootKey);
     if (file) return file;
-    const found = await findFolderFileByMeta(song);
+    const found = await findFolderFileByMeta(song, rootKey);
     if (found) {
       song.folderPath = found.path;
       song.missing = false;
@@ -1631,10 +1667,10 @@ async function loadFile(song, options = {}) {
       return found.file;
     }
   }
-  if (song.storage === 'folder' && bankHandle && song.file) {
+  if (song.storage === 'folder' && root && song.file) {
     // Compatibilidade com arquivos gravados na raiz da pasta por versões antigas.
     try {
-      const handle = await bankHandle.getFileHandle(song.file);
+      const handle = await root.getFileHandle(song.file);
       const file = await handle.getFile();
       if (file) return file;
     } catch (err) { /* segue para o IndexedDB */ }
@@ -3672,7 +3708,7 @@ function invalidatePreloadedSong(songId, blob) {
 
 async function preloadSong(song, token) {
   if (!song || song.missing) return;
-  if (song.folderPath && !bankHandle) return;
+  if (song.folderPath && !songRootHandle(song)) return;
   if (preloadedFiles.has(song.id) &&
     (song.type !== 'pdf' || preloadedPdfDocs.has(song.id) || !window.pdfjsLib)) return;
 
@@ -4964,12 +5000,6 @@ async function init() {
     console.warn('Pasta das cifras não revinculada.', err);
   }
 
-  // Restaura a pasta atual da sessão.
-  const savedFolder = session && (session.folderPath || session.currentFolderPath);
-  if (savedFolder && typeof savedFolder === 'string') {
-    currentFolderPath = savedFolder;
-  }
-
   // Reabre a cifra e a posição em que o usuário estava antes de minimizar.
   if (session && session.viewer) {
     try {
@@ -4977,8 +5007,6 @@ async function init() {
     } catch (err) {
       console.warn('Não foi possível retomar a cifra anterior.', err);
     }
-  } else if (savedFolder) {
-    render();
   }
 
   if (location.protocol === 'file:') {
