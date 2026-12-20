@@ -65,6 +65,7 @@ function exposeState() {
   window.__actions = {
     pickLibraryFolder, pickRootFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath,
     getDirHandleForAreaPath, readAreaEntries, openAreaFolder, setActiveArea,
+    createRepertoire, deleteRepertoire,
     renderLibrary, loadSearchIndex, refreshSearchIndexInBackground,
     rootHandle: (area) => rootHandle(area),
     songsSnapshot: () => songs.map((s) => ({ id: s.id, rootKey: s.rootKey || (s.folderPath ? 'bank' : null), originId: s.originId || s.id, folderPath: s.folderPath || '' })),
@@ -246,6 +247,149 @@ async function readAreaEntries(area, path) {
 async function readFolderEntriesForPath(path) {
   return readAreaEntries('bank', path);
 }
+
+function isValidRepertoireName(name) {
+  const n = String(name || '').trim();
+  if (!n) return false;
+  if (n.includes('/')) return false;
+  if (n.startsWith('.')) return false;
+  return true;
+}
+
+async function createRepertoire(name) {
+  const raw = String(name || '');
+  const n = raw.trim();
+  if (!isValidRepertoireName(n)) {
+    const err = new Error('INVALID_NAME');
+    err.code = 'INVALID_NAME';
+    throw err;
+  }
+  const ok = await ensureRootPermission('general');
+  if (!ok || !rootHandle('general')) {
+    const err = new Error('NO_GENERAL_ROOT');
+    err.code = 'NO_GENERAL_ROOT';
+    throw err;
+  }
+  const entries = await readAreaEntries('general', '');
+  const exists = (entries.files || []).some((r) => r && r.isRepertoire && r.name === n);
+  if (exists) {
+    const err = new Error('ALREADY_EXISTS');
+    err.code = 'ALREADY_EXISTS';
+    throw err;
+  }
+  // create only after checagem
+  const root = rootHandle('general');
+  await root.getDirectoryHandle(n, { create: true });
+  currentFolderPath = n;
+  activeArea = 'general';
+  await renderLibrary();
+  saveSession();
+  return { name: n, path: n };
+}
+
+async function deleteRepertoire(path) {
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  if (!clean || clean.includes('/') || clean.startsWith('.')) {
+    const err = new Error('INVALID_NAME');
+    err.code = 'INVALID_NAME';
+    throw err;
+  }
+  const ok = await ensureRootPermission('general');
+  if (!ok) {
+    const err = new Error('NO_GENERAL_ROOT');
+    err.code = 'NO_GENERAL_ROOT';
+    throw err;
+  }
+  const dir = await getDirHandleForAreaPath('general', clean);
+  if (!dir) {
+    const err = new Error('NOT_FOUND');
+    err.code = 'NOT_FOUND';
+    throw err;
+  }
+  // Collect real entries (files/dirs) up to depth 12
+  async function walk(handle, prefix, depth, out) {
+    if (depth > 12) { out.push(prefix + '/*'); return; }
+    for await (const entry of handle.values()) {
+      const p = prefix ? prefix + '/' + entry.name : entry.name;
+      if (entry.kind === 'file') out.push(p);
+      else if (entry.kind === 'directory') {
+        out.push(p + '/');
+        await walk(entry, p, depth + 1, out);
+      }
+    }
+  }
+  const real = [];
+  await walk(dir, clean, 1, real);
+  const realFiles = real.filter((p) => !p.endsWith('/'));
+  // Only records created as explicit copies by the app count as known.
+  // readAreaEntries() synthesizes in-memory records for arbitrary files while
+  // navigating; those must not become "known" for deletion safety.
+  const known = new Set(
+    songs
+      .filter((s) => (s.rootKey || 'bank') === 'general' && s.source === 'repertoire' && typeof s.folderPath === 'string' && s.folderPath.startsWith(clean + '/'))
+      .map((s) => String(s.folderPath))
+  );
+  const unknown = [];
+  // any real file without a matching registered copy record is unknown
+  for (const p of realFiles) {
+    if (!known.has(p)) unknown.push(p);
+  }
+  // any real directory that is not on the path to any known file is suspicious
+  for (const p of real) {
+    if (!p.endsWith('/')) continue;
+    const dirPath = p.slice(0, -1);
+    const hasKnownInside = Array.from(known).some((k) => k === dirPath || k.startsWith(dirPath + '/'));
+    if (!hasKnownInside) unknown.push(dirPath);
+  }
+  if (unknown.length) {
+    const err = new Error('UNKNOWN_FILES');
+    err.code = 'UNKNOWN_FILES';
+    err.files = unknown;
+    throw err;
+  }
+
+  // safe to delete: remove registered files then directories bottom-up
+  const toRemove = songs.filter((s) => (s.rootKey || 'bank') === 'general' && s.source === 'repertoire' && typeof s.folderPath === 'string' && (s.folderPath === clean || s.folderPath.startsWith(clean + '/')));
+  let removed = 0;
+  async function removeKnownFiles(handle, prefix, depth) {
+    if (depth > 12) return;
+    const dirs = [];
+    for await (const entry of handle.values()) {
+      const p = prefix ? prefix + '/' + entry.name : entry.name;
+      if (entry.kind === 'file') {
+        if (known.has(p)) { await handle.removeEntry(entry.name); removed++; }
+      } else if (entry.kind === 'directory') {
+        dirs.push({ name: entry.name, handle: entry, path: p });
+      }
+    }
+    for (const d of dirs) {
+      await removeKnownFiles(d.handle, d.path, depth + 1);
+      try { await handle.removeEntry(d.name); } catch (e) { try { await handle.removeEntry(d.name, { recursive: false }); } catch (_) {} }
+    }
+  }
+  await removeKnownFiles(dir, clean, 1);
+  // finally remove the repertoire directory itself
+  const root = rootHandle('general');
+  try { await root.removeEntry(clean); } catch (e) {
+    try { await root.removeEntry(clean, { recursive: false }); } catch (_) { /* best effort */ }
+  }
+  // remove song records
+  const removeIds = new Set(toRemove.map((s) => s.id));
+  if (removeIds.size) {
+    songs = songs.filter((s) => !removeIds.has(s.id));
+    for (const id of removeIds) {
+      try { await deleteOne('songs', id); } catch (_) { /* best effort */ }
+      try { mem.songs.delete(id); mem.texts.delete(id); } catch (_) { /* ignore */ }
+    }
+  }
+  if (currentFolderPath === clean || currentFolderPath.startsWith(clean + '/')) {
+    currentFolderPath = '';
+  }
+  render();
+  saveSession();
+  return { removed };
+}
+
 
 function openAreaFolder(area, path) {
   const next = String(path || '').replace(/^\/+|\/+$/g, '');
@@ -2490,7 +2634,10 @@ async function renderLibrary() {
     if (!currentFolderPath) {
       bar = `
       <div class="bar">
-        <button data-act="new-repertoire">Novo repertório</button>
+        <div class="list-add" style="flex:1 1 260px">
+          <input id="newRepertoireName" type="text" placeholder="Novo repertório" aria-label="Nome do repertório">
+          <button class="primary" data-act="create-repertoire">Criar</button>
+        </div>
         <button data-act="open-general-folder">Trocar pasta</button>
       </div>`;
     } else {
@@ -4491,6 +4638,39 @@ function bindEvents() {
         case 'open-repertoire': {
           const path = element.dataset.path || '';
           await openAreaFolder('general', path);
+          break;
+        }
+        case 'create-repertoire': {
+          const input = document.getElementById('newRepertoireName');
+          const name = input ? input.value : '';
+          try {
+            await createRepertoire(name);
+            toast('Repertório criado.');
+          } catch (err) {
+            if (err && err.code === 'ALREADY_EXISTS') toast('Já existe um repertório com esse nome.', 'error');
+            else if (err && err.code === 'INVALID_NAME') toast('Nome inválido para repertório.', 'error');
+            else toast('Não foi possível criar o repertório.', 'error');
+          }
+          break;
+        }
+        case 'delete-repertoire': {
+          const path = String(currentFolderPath || '').replace(/^\/+|\/+$/g, '');
+          if (!path) break;
+          // count known copy records in this repertoire
+          const count = songs.filter((s) => (s.rootKey || 'bank') === 'general' && typeof s.folderPath === 'string' && s.folderPath.startsWith(path + '/')).length;
+          const msg = `Excluir o repertório "${path}"? ${count} arquivo(s) registrado(s) serão removidos. Os originais do banco não serão apagados.`;
+          if (!confirm(msg)) break;
+          try {
+            const res = await deleteRepertoire(path);
+            toast(`Repertório excluído (${res.removed} arquivo(s)).`);
+          } catch (err) {
+            if (err && err.code === 'UNKNOWN_FILES') {
+              const files = Array.isArray(err.files) ? err.files.slice(0, 5).join(', ') : '';
+              toast(`Exclusão bloqueada: há arquivos não registrados na pasta${files ? ': ' + files : ''}.`, 'error');
+            } else {
+              toast('Não foi possível excluir o repertório.', 'error');
+            }
+          }
           break;
         }
         case 'fav':
