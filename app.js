@@ -14,7 +14,6 @@ const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const DB_NAME = 'cifras';
 const DB_VERSION = 4;
 const THEME_KEY = 'cifras-theme';
-const OPEN_LIST_KEY = 'cifras-open-list';
 const SESSION_KEY = 'cifras-session';
 const SESSION_TTL = 12 * 60 * 60 * 1000; // restaura a sessão por até 12 h
 const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB por arquivo
@@ -32,20 +31,16 @@ let db = null;
 let storageWarningShown = false;
 const mem = {
   songs: new Map(),
-  lists: new Map(),
   files: new Map(),
   texts: new Map(),
   originals: new Map()
 };
 
 let songs = [];
-let lists = [];
 let view = 'lib';
 let q = '';
 let tag = '';
 let sortMode = 'name';
-let openList = null;
-let editingList = null;
 let currentFolderPath = '';
 let activeArea = 'bank';
 let folderEntriesCache = { path: null, area: 'bank', folders: [], files: [] };
@@ -86,8 +81,6 @@ function exposeState() {
   };
 }
 
-let dragState = null;
-const addQ = {};
 
 let queue = [];
 let qi = 0;
@@ -152,9 +145,6 @@ function songById(id) {
   return songs.find((song) => song.id === id);
 }
 
-function listById(id) {
-  return lists.find((list) => list.id === id);
-}
 
 function naturalNameCompare(a, b) {
   return String(a || '').localeCompare(String(b || ''), 'pt', { numeric: true, sensitivity: 'base' });
@@ -765,7 +755,7 @@ function historyState() {
 function pushNav(layer, extra) {
   const depth = (Number(historyState().depth) || 0) + 1;
   try {
-    history.pushState(Object.assign({ cifras: layer, depth, view, openList: openList || null, t: Date.now() }, extra || {}), '');
+    history.pushState(Object.assign({ cifras: layer, depth, view, t: Date.now() }, extra || {}), '');
   } catch (err) { /* ignore */ }
 }
 
@@ -784,26 +774,13 @@ function initHistory() {
 
 function viewFromState(state) {
   if (!state) return view;
-  return state.view === 'lists' || state.view === 'lib' ? state.view : view;
+  return state.view === 'lib' ? 'lib' : view;
 }
 
-/* Troca de aba sincronizada com o histórico: voltar de Repertórios leva à
-   Biblioteca em vez de fechar o app. */
-function setView(next, options = {}) {
-  if (next !== 'lib' && next !== 'lists') return;
-  const changed = view !== next;
-  view = next;
-  if (changed) render();
-  if (options.fromHistory) return;
-  if (next === 'lists') {
-    if (changed) pushNav('tab', { view: 'lists' });
-  } else {
-    const depth = Number(historyState().depth) || 0;
-    if (depth > 0) {
-      navSkipGuard++;
-      try { history.go(-depth); } catch (err) { navSkipGuard--; }
-    }
-  }
+function setView(next) {
+  if (next !== 'lib' || view === 'lib') return;
+  view = 'lib';
+  render();
   saveSession();
 }
 
@@ -819,7 +796,7 @@ function handlePopState() {
     return;
   }
 
-  const hadLayers = viewerOpen || view !== 'lib' || Boolean(openList) ||
+  const hadLayers = viewerOpen || view !== 'lib' ||
     $('#modal').classList.contains('show') ||
     ($('#viewerMenu') && !$('#viewerMenu').hidden);
 
@@ -869,18 +846,6 @@ function applyHistoryState(state) {
     view = wantedView;
     render();
   }
-  if (state.openList && listById(state.openList)) {
-    if (openList !== state.openList) {
-      openList = state.openList;
-      rememberOpenList();
-      render();
-    }
-  } else if (openList) {
-    openList = null;
-    editingList = null;
-    rememberOpenList();
-    render();
-  }
 }
 
 /* ============================================================
@@ -926,8 +891,6 @@ function saveSession() {
     q,
     tag,
     sortMode,
-    openList,
-    editingList,
     zoom,
     invert,
     folderPath: currentFolderPath,
@@ -943,14 +906,12 @@ function saveSessionSoon() {
 
 function applySessionUi(session) {
   if (!session) return;
-  if (session.view === 'lists' || session.view === 'lib') view = session.view;
+  if (session.view === 'lib') view = 'lib';
   if (typeof session.q === 'string') q = session.q;
   if (typeof session.tag === 'string') tag = session.tag;
   if (['name', 'recent', 'artist', 'type'].includes(session.sortMode)) sortMode = session.sortMode;
   if (Number.isFinite(session.zoom)) zoom = Math.max(0.5, Math.min(3, session.zoom));
   invert = Boolean(session.invert);
-  if (session.openList && listById(session.openList)) openList = session.openList;
-  if (session.editingList && session.editingList === openList) editingList = session.editingList;
 }
 
 async function restoreViewerSession(session) {
@@ -960,7 +921,7 @@ async function restoreViewerSession(session) {
   queue = ordered;
   qi = Math.max(0, Math.min(ordered.length - 1, Number(session.viewer.qi) || 0));
   const src = session.viewer.source;
-  queueSource = (src === 'list' || src === 'folder' || src === 'search' || src === 'library') ? src : 'library';
+  queueSource = (src === 'folder' || src === 'search' || src === 'library') ? src : 'library';
   await openViewer({
     scrollTop: Number(session.viewer.scrollTop) || 0,
     scrollLeft: Number(session.viewer.scrollLeft) || 0
@@ -1075,9 +1036,10 @@ function ensureSongFromIndexEntry(path, entry) {
 
 async function loadSearchIndex() {
   searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
-  if (!bankHandle) return searchIndex;
+  const bank = rootHandle('bank');
+  if (!bank) return searchIndex;
   try {
-    const handle = await bankHandle.getFileHandle(INDEX_FILENAME);
+    const handle = await bank.getFileHandle(INDEX_FILENAME);
     const file = await handle.getFile();
     const text = await file.text();
     const parsed = JSON.parse(text);
@@ -1093,23 +1055,25 @@ async function loadSearchIndex() {
 }
 
 async function writeSearchIndex(index) {
-  if (!bankHandle) return false;
+  const bank = rootHandle('bank');
+  if (!bank) return false;
   const payload = JSON.stringify(index);
   const tmpName = INDEX_FILENAME + '.tmp';
-  const tmp = await bankHandle.getFileHandle(tmpName, { create: true });
+  const tmp = await bank.getFileHandle(tmpName, { create: true });
   const writable = await tmp.createWritable();
   await writable.write(payload);
   await writable.close();
   // overwrite final
-  const finalHandle = await bankHandle.getFileHandle(INDEX_FILENAME, { create: true });
+  const finalHandle = await bank.getFileHandle(INDEX_FILENAME, { create: true });
   const fw = await finalHandle.createWritable();
   await fw.write(payload);
   await fw.close();
-  try { await bankHandle.removeEntry(tmpName); } catch (err) { /* ignore */ }
+  try { await bank.removeEntry(tmpName); } catch (err) { /* ignore */ }
   return true;
 }
 
 function indexedEntryFor(song) {
+  if (song && song.rootKey === 'general') return song;
   const path = song && song.folderPath ? song.folderPath : '';
   const entry = path && searchIndex && searchIndex.entradas ? searchIndex.entradas[path] : null;
   if (!entry) return song;
@@ -1126,14 +1090,15 @@ function indexedEntryFor(song) {
 }
 
 async function refreshSearchIndexInBackground() {
-  if (!bankHandle || indexRefreshRunning) return { changed: 0, skipped: 0 };
+  const bank = rootHandle('bank');
+  if (!bank || indexRefreshRunning) return { changed: 0, skipped: 0 };
   indexRefreshRunning = true;
   try { window.indexRefreshRunning = true; } catch (err) {}
   try {
     const loaded = searchIndex && searchIndex.entradas ? searchIndex : await loadSearchIndex();
     const oldEntries = loaded.entradas || {};
     const files = [];
-    await collectFolderFiles(bankHandle, '', 0, files);
+    await collectFolderFiles(bank, '', 0, files);
     const nextEntries = {};
     let changed = 0;
     let scanned = 0;
@@ -1714,34 +1679,20 @@ async function saveMeta(song) {
 }
 
 async function deleteSongRecord(id) {
-  const affected = lists.filter((list) => list.items.includes(id));
-  const updatedLists = affected.map((list) => ({
-    ...list,
-    items: list.items.filter((item) => item !== id),
-    updatedAt: Date.now()
-  }));
-
   if (!db) {
     mem.songs.delete(id);
     mem.files.delete(id);
     mem.texts.delete(id);
     mem.originals.delete(id);
-    for (const list of updatedLists) mem.lists.set(list.id, list);
-    return updatedLists;
+    return;
   }
 
-  await tx(['songs', 'files', 'texts', 'originals', 'lists'], 'readwrite', (stores) => {
-    const ops = [
-      req(stores[0].delete(id)),
-      req(stores[1].delete(id)),
-      req(stores[2].delete(id)),
-      req(stores[3].delete(id))
-    ];
-    for (const list of updatedLists) ops.push(req(stores[4].put(list)));
-    return Promise.all(ops);
-  });
-
-  return updatedLists;
+  await tx(['songs', 'files', 'texts', 'originals'], 'readwrite', (stores) => Promise.all([
+    req(stores[0].delete(id)),
+    req(stores[1].delete(id)),
+    req(stores[2].delete(id)),
+    req(stores[3].delete(id))
+  ]));
 }
 
 async function readFolderEntries(folder) {
@@ -2363,9 +2314,8 @@ async function updateStorageEstimate() {
 }
 
 async function loadAll() {
-  const [songMetas, listRecords, textRecords] = await Promise.all([
+  const [songMetas, textRecords] = await Promise.all([
     getAll('songs'),
-    getAll('lists'),
     getAll('texts')
   ]);
 
@@ -2375,13 +2325,6 @@ async function loadAll() {
     buildHay(song);
     return song;
   });
-
-  lists = listRecords
-    .map((list) => ({ ...list, items: Array.isArray(list.items) ? list.items : [] }))
-    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.name.localeCompare(b.name, 'pt'));
-
-  if (openList && !listById(openList)) openList = null;
-  if (editingList && !listById(editingList)) editingList = null;
 }
 
 /* ============================================================
@@ -2448,7 +2391,7 @@ async function importFiles(fileList, options = {}) {
     await requestPersistence();
 
     let canWriteFolder = false;
-    if (copyToFolder && (bankHandle || pendingBankHandle)) {
+    if (copyToFolder && (rootHandle('bank') || pendingBankHandle)) {
       canWriteFolder = await ensureFolderPermission();
       if (!canWriteFolder) {
         toast('Sem permissão de escrita na pasta: as cifras serão guardadas só no app.', 'error');
@@ -2615,10 +2558,12 @@ async function importFiles(fileList, options = {}) {
 /* ============================================================
    Lista e busca
    ============================================================ */
-function filtered() {
+function filtered({ scope = 'bank' } = {}) {
   const terms = norm(q).split(/\s+/).filter(Boolean);
 
   const visible = songs.filter((song) => {
+    const rootKey = song.rootKey || (song.folderPath ? 'bank' : 'local');
+    if (rootKey === 'general') return false; // 'general' nunca entra na busca, qualquer scope
     const source = indexedEntryFor(song);
     if (tag) {
       if (tag === '★') {
@@ -2837,8 +2782,7 @@ renderLibrary._token = 0;
 
 function addSongResultsHtml(term = '') {
   const terms = norm(term).split(/\s+/).filter(Boolean);
-  const matches = filtered()
-    .filter((song) => (song.rootKey || (song.folderPath ? 'bank' : 'local')) !== 'general')
+  const matches = filtered({ scope: 'bank' })
     .filter((song) => {
       const source = indexedEntryFor(song);
       const hay = source._hay || buildHay(source);
@@ -2871,98 +2815,8 @@ function openAddSongModal() {
   showModal();
 }
 
-function addResultsHtml(list) {
-  const terms = norm(addQ[list.id] || '').split(/\s+/).filter(Boolean);
-  const matches = songs
-    .filter((song) => !list.items.includes(song.id) && terms.every((word) => (song._hay || '').includes(word)))
-    .sort((a, b) => a.name.localeCompare(b.name, 'pt', { sensitivity: 'base' }))
-    .slice(0, 30);
 
-  if (!matches.length) {
-    return '<div class="hint" style="padding:6px 4px">Nenhuma música encontrada.</div>';
-  }
 
-  return matches.map((song) => `
-    <div class="row" data-song="${song.id}">
-      <button class="main" data-act="add-to-list" data-list="${list.id}" data-song="${song.id}">
-        <span class="name">${esc(song.name)}</span>
-        <span class="sub">${esc(subtitle(song))}</span>
-      </button>
-      ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
-      <button class="primary" data-act="add-to-list" data-list="${list.id}" data-song="${song.id}"
-        aria-label="Adicionar ${esc(song.name)}">
-        <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-      </button>
-    </div>
-  `).join('');
-}
-
-function listCard(list) {
-  const expanded = openList === list.id;
-  const editing = expanded && editingList === list.id;
-  const rows = list.items.map((songId, index) => {
-    const song = songById(songId);
-    if (!song) return '';
-    const content = `<span class="name">${esc(song.name)}</span>
-        <span class="sub">${esc(song.artist || (song.type ? song.type.toUpperCase() : ''))}</span>`;
-    return `<div class="row ${editing ? 'editing' : ''}" data-list="${list.id}" data-song="${song.id}" data-index="${index}">
-      ${editing ? `<span class="drag-handle" title="Arraste para reordenar" aria-label="Arraste para reordenar ${esc(song.name)}">
-        <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>
-      </span>` : ''}
-      <span class="index">${index + 1}</span>
-      ${editing
-        ? `<div class="main edit-target" aria-label="Arraste para reordenar ${esc(song.name)}">${content}</div>`
-        : `<button class="main" data-act="play-list-song" data-list="${list.id}" data-index="${index}">${content}</button>`}
-      ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
-      ${editing ? `<div class="actions">
-        <button class="icon-btn danger" data-act="remove-from-list" data-list="${list.id}" data-index="${index}" aria-label="Remover do repertório" title="Remover do repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-        </button>
-      </div>` : ''}
-    </div>`;
-  }).join('');
-
-  return `<div class="list-card">
-    <div class="row list-head" data-act="toggle-list" data-list="${list.id}">
-      <button class="main" data-act="toggle-list" data-list="${list.id}" aria-expanded="${expanded}">
-        <span class="name"><span class="list-caret" aria-hidden="true">${expanded ? '▾' : '▸'}</span> ${esc(list.name)}</span>
-        <span class="sub">${list.items.length} música(s)${editing ? ' · editando' : (expanded ? '' : ' · toque para abrir')}</span>
-      </button>
-      <div class="actions" data-act="noop">
-        <button class="primary" data-act="play-list" data-list="${list.id}" aria-label="Tocar repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg><span class="label"> Tocar</span>
-        </button>
-        <button data-act="edit-list" data-list="${list.id}">${editing ? 'Concluir' : 'Editar'}</button>
-        <button data-act="export-list" data-list="${list.id}" ${list.items.length ? '' : 'disabled'}
-          aria-label="Exportar repertório em zip" title="Exportar repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg><span class="label"> Exportar</span>
-        </button>
-        <button class="danger" data-act="delete-list" data-list="${list.id}" aria-label="Excluir repertório" title="Excluir repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-        </button>
-      </div>
-    </div>
-    ${expanded ? (rows
-      ? `<div class="list-songs">${rows}</div>
-        ${editing ? '<p class="hint drag-hint">Arraste pela alça ⠿ para reordenar. Toque em ✕ para remover.</p>' : ''}`
-      : '<div class="empty" style="padding:22px 12px">Repertório vazio. Toque em Editar para adicionar músicas.</div>') : ''}
-    ${editing ? `<div class="add-box">
-      <input type="search" data-addq="${list.id}" placeholder="Digite para buscar e adicionar…"
-        value="${esc(addQ[list.id] || '')}" autocomplete="off" aria-label="Buscar músicas para adicionar">
-      <div class="add-results" data-results="${list.id}">${addResultsHtml(list)}</div>
-    </div>` : ''}
-  </div>`;
-}
-
-function renderListsView() {
-  $('#main').innerHTML = `
-    <div class="bar">
-      <input type="text" id="newListName" placeholder="Nome do novo repertório" autocomplete="off">
-      <button class="primary" data-act="create-list">Criar</button>
-    </div>
-    ${lists.length ? lists.map(listCard).join('') : '<div class="empty">Nenhum repertório ainda.<br>Crie um para organizar as músicas de cada culto.</div>'}
-  `;
-}
 
 /* ============================================================
    Ações da lista de cifras e repertórios
@@ -2991,27 +2845,7 @@ function openFromLibrary(song) {
   openViewer();
 }
 
-function playList(list) {
-  queue = list.items.filter((id) => songById(id));
-  if (!queue.length) {
-    toast('Este repertório está vazio.');
-    return;
-  }
-  queueSource = 'list';
-  qi = 0;
-  openViewer();
-}
 
-function playListSong(list, songId) {
-  queue = list.items.filter((id) => songById(id));
-  qi = queue.indexOf(songId);
-  if (qi < 0) {
-    queue = [songId];
-    qi = 0;
-  }
-  queueSource = 'list';
-  openViewer();
-}
 
 function updateStepButtons() {
   const prev = $('#prevSong');
@@ -3031,229 +2865,19 @@ function stepSong(delta) {
   showSong();
 }
 
-async function createList() {
-  const input = $('#newListName');
-  if (!input) return;
-  const name = input.value.trim();
-  if (!name) {
-    input.focus();
-    return;
-  }
 
-  const list = {
-    id: uid(),
-    name,
-    items: [],
-    createdAt: Date.now(),
-    updatedAt: Date.now()
-  };
 
-  try {
-    await putOne('lists', list);
-    lists.push(list);
-    openList = list.id;
-    editingList = list.id;
-    rememberOpenList();
-    addQ[list.id] = '';
-    render();
-    pushNav('list', { view: 'lists', openList: list.id });
-    requestAnimationFrame(() => {
-      const field = document.querySelector('[data-addq="' + list.id + '"]');
-      if (field) field.focus();
-    });
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível criar o repertório.', 'error');
-  }
-}
 
-function rememberOpenList() {
-  try {
-    if (openList) sessionStorage.setItem(OPEN_LIST_KEY, openList);
-    else sessionStorage.removeItem(OPEN_LIST_KEY);
-  } catch (err) { /* ignore */ }
-}
 
-function focusAddField(listId) {
-  requestAnimationFrame(() => {
-    const field = document.querySelector('[data-addq="' + listId + '"]');
-    if (field) field.focus();
-  });
-}
 
-async function toggleList(list) {
-  const opening = openList !== list.id;
-  openList = opening ? list.id : null;
-  if (!opening && editingList === list.id) editingList = null;
-  if (opening && editingList && editingList !== list.id) editingList = null;
-  rememberOpenList();
-  render();
-  if (opening) pushNav('list', { view: 'lists', openList: list.id });
-  else backNav('list');
-  saveSession();
-}
 
-async function toggleEditList(list) {
-  if (editingList === list.id) {
-    editingList = null;
-    render();
-    return;
-  }
-  openList = list.id;
-  editingList = list.id;
-  rememberOpenList();
-  if (!addQ[list.id]) addQ[list.id] = '';
-  render();
-  focusAddField(list.id);
-}
 
-async function addToLibraryList(list, songId) {
-  if (list.items.includes(songId)) return;
-  list.items.push(songId);
-  list.updatedAt = Date.now();
-  try {
-    await putOne('lists', list);
-    addQ[list.id] = '';
-    render();
-    focusAddField(list.id);
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível adicionar a música.', 'error');
-  }
-}
 
-function dragAfterRow(container, y, draggedRow) {
-  const rows = Array.from(container.querySelectorAll('.row[data-index]'))
-    .filter((row) => row !== draggedRow && !row.classList.contains('dragging'));
-  let closest = { offset: -Infinity, row: null };
-  for (const row of rows) {
-    const box = row.getBoundingClientRect();
-    const offset = y - box.top - box.height / 2;
-    if (offset < 0 && offset > closest.offset) {
-      closest = { offset, row };
-    }
-  }
-  return closest.row;
-}
 
-async function reorderList(list, orderedIds) {
-  const visible = new Set(orderedIds);
-  let next = 0;
-  const items = list.items.map((id) => (visible.has(id) ? orderedIds[next++] : id));
-  if (items.every((id, index) => id === list.items[index])) {
-    render();
-    return;
-  }
-  list.items = items;
-  list.updatedAt = Date.now();
-  try {
-    await putOne('lists', list);
-    render();
-    toast('Ordem atualizada.');
-  } catch (err) {
-    console.error(err);
-    render();
-    toast('Não foi possível salvar a nova ordem.', 'error');
-  }
-}
-
-async function removeListItem(list, index) {
-  const [removedId] = list.items.splice(index, 1);
-  list.updatedAt = Date.now();
-  try {
-    await putOne('lists', list);
-    render();
-    if (removedId) {
-      toastWithAction('Música removida do repertório.', 'Desfazer', async () => {
-        const target = listById(list.id);
-        if (!target) return;
-        target.items.splice(Math.min(index, target.items.length), 0, removedId);
-        target.updatedAt = Date.now();
-        await putOne('lists', target);
-        render();
-        toast('Música devolvida ao repertório.');
-      });
-    }
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível remover a música.', 'error');
-  }
-}
-
-async function deleteList(list) {
-  if (!confirm('Excluir o repertório "' + list.name + '"? As cifras continuam na biblioteca.')) return;
-  try {
-    await deleteOne('lists', list.id);
-    lists = lists.filter((item) => item.id !== list.id);
-    if (openList === list.id) {
-      openList = null;
-      rememberOpenList();
-    }
-    if (editingList === list.id) editingList = null;
-    render();
-    if (historyState().openList === list.id) backNav('list');
-    toastWithAction('Repertório excluído.', 'Desfazer', async () => {
-      await putOne('lists', list);
-      if (!listById(list.id)) lists.push(list);
-      render();
-      toast('Repertório restaurado.');
-    });
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível excluir o repertório.', 'error');
-  }
-}
 
 /* ============================================================
    Exportação de repertório (zip)
    ============================================================ */
-function openExportModal(list) {
-  if (!list.items.length) {
-    toast('Este repertório está vazio.');
-    return;
-  }
-  pendingExport = null;
-
-  const found = list.items.map(songById).filter(Boolean);
-  const exportableSongs = found.filter((song) => song.type === 'pdf' || song.type === 'image');
-  const otherSongs = found.filter((song) => song.type !== 'pdf' && song.type !== 'image');
-  const total = found.reduce((sum, song) => sum + (Number(song.size) || 0), 0);
-  const missing = list.items.length - found.length;
-  const big = total > MAX_ZIP_BYTES;
-
-  $('#modalBody').innerHTML = `
-    <h2 id="modalTitle">Exportar repertório</h2>
-    <div class="file-name">${esc(list.name)}</div>
-    <p class="export-info">
-      ${found.length} música(s) · ${formatBytes(total)} no total.
-    </p>
-    ${big ? `<p class="export-info export-warn">Repertório grande: o tablet pode demorar e precisar de memória. Se falhar, exporte em partes.</p>` : ''}
-    ${missing ? `<p class="export-info export-warn">${missing} música(s) não estão mais na biblioteca e ficarão de fora.</p>` : ''}
-
-    <h3 class="export-title">Zip com os arquivos originais</h3>
-    <p class="export-info">Reúne PDFs, DOCs e imagens como estão, na ordem do repertório. Nada é alterado.</p>
-    <div class="modal-actions">
-      <button class="primary grow" data-act="export-zip-download" data-list="${list.id}">⤓ Baixar .zip</button>
-      <button data-act="export-zip-share" data-list="${list.id}">Compartilhar</button>
-    </div>
-
-    <h3 class="export-title">PDF único (PDFs e imagens)</h3>
-    <p class="export-info">
-      Junta as cifras em PDF e as imagens PNG/JPEG em um só PDF, na ordem do repertório, bom para ler, imprimir ou enviar pelo celular.
-      ${exportableSongs.length ? '' : '<br><strong>Este repertório não tem nenhuma cifra em PDF ou imagem.</strong>'}
-    </p>
-    ${otherSongs.length ? `<p class="export-info export-warn">Ficarão de fora do PDF único (${otherSongs.length}): ${esc(otherSongs.slice(0, 8).map((song) => song.name).join(', '))}${otherSongs.length > 8 ? '…' : ''}. Use o zip para levá-las.</p>` : ''}
-    <div class="modal-actions">
-      <button class="primary grow" data-act="export-pdf-download" data-list="${list.id}" ${exportableSongs.length ? '' : 'disabled'}>⤓ Baixar .pdf</button>
-      <button data-act="export-pdf-share" data-list="${list.id}" ${exportableSongs.length ? '' : 'disabled'}>Compartilhar</button>
-    </div>
-
-    <div class="modal-actions">
-      <button data-act="cancel-export">Cancelar</button>
-    </div>
-  `;
-  showModal();
-}
 
 async function buildListZip(list, onProgress) {
   if (!window.JSZip) throw new Error('JSZip não carregado');
@@ -3903,18 +3527,13 @@ async function saveEdit() {
 }
 
 async function deleteSong(song) {
-  const count = lists.filter((list) => list.items.includes(song.id)).length;
   const mapped = Boolean(song.folderPath) || song.source === 'folder';
-  const warning = (mapped
+  const warning = mapped
     ? 'Ocultar "' + song.name + '" da biblioteca?\n\nO arquivo original continua na pasta do tablet.'
-    : 'Excluir "' + song.name + '" do aparelho?') +
-    (count ? '\n\nEla também será removida de ' + count + ' repertório(s).' : '');
+    : 'Excluir "' + song.name + '" do aparelho?';
   if (!confirm(warning)) return;
 
   const snapshot = JSON.parse(JSON.stringify(song));
-  const affectedLists = lists
-    .filter((list) => list.items.includes(song.id))
-    .map((list) => ({ ...list, items: list.items.slice() }));
   let keptBlob = null;
   if (!mapped) {
     try { keptBlob = await loadFile(song); } catch (err) { /* ignore */ }
@@ -3925,12 +3544,8 @@ async function deleteSong(song) {
     if (mapped && song.folderPath) {
       hideFolderPath(song.folderPath);
     }
-    const updatedLists = await deleteSongRecord(song.id);
+    await deleteSongRecord(song.id);
     songs = songs.filter((item) => item.id !== song.id);
-    for (const updated of updatedLists) {
-      const index = lists.findIndex((list) => list.id === updated.id);
-      if (index >= 0) lists[index] = updated;
-    }
     closeModal();
     render();
     toastWithAction(
@@ -3942,17 +3557,6 @@ async function deleteSong(song) {
         }
         await saveSongRecord(snapshot, keptBlob, snapshot.text || '');
         if (!songById(snapshot.id)) songs.push(snapshot);
-        for (const oldList of affectedLists) {
-          const target = listById(oldList.id);
-          if (target) {
-            target.items = oldList.items;
-            target.updatedAt = Date.now();
-            await putOne('lists', target);
-          } else {
-            lists.push(oldList);
-            await putOne('lists', oldList);
-          }
-        }
         render();
         toast('Cifra restaurada.');
       }
@@ -3991,12 +3595,8 @@ async function deleteFolderFile(song) {
     }
 
     setHiddenPaths(hiddenPaths().filter((path) => path !== song.folderPath));
-    const updatedLists = await deleteSongRecord(song.id);
+    await deleteSongRecord(song.id);
     songs = songs.filter((item) => item.id !== song.id);
-    for (const updated of updatedLists) {
-      const index = lists.findIndex((list) => list.id === updated.id);
-      if (index >= 0) lists[index] = updated;
-    }
     closeModal();
     render();
     toast('Arquivo apagado da pasta.');
@@ -4744,8 +4344,6 @@ function bindEvents() {
 
   const tabLibrary = $('#tabLibrary');
   if (tabLibrary) tabLibrary.addEventListener('click', () => { setView('lib'); });
-  const tabLists = $('#tabLists');
-  if (tabLists) tabLists.addEventListener('click', () => { setView('lists'); });
 
   main.addEventListener('change', (event) => {
     if (event.target.id === 'sortMode') {
@@ -4795,13 +4393,8 @@ function bindEvents() {
     if (!element) return;
 
     const action = element.dataset.act;
-    const listEl = element.closest('[data-list]');
-    const listId = element.dataset.list || (listEl ? listEl.dataset.list : null);
-    const list = listId ? listById(listId) : null;
     const songId = element.dataset.song || (element.closest('[data-song]') ? element.closest('[data-song]').dataset.song : null);
     const song = songId ? songById(songId) : null;
-    const indexEl = element.closest('[data-index]');
-    const index = indexEl ? Number(indexEl.dataset.index) : -1;
 
     try {
       switch (action) {
@@ -4956,33 +4549,6 @@ function bindEvents() {
         case 'export-folder-pdf-share':
           await exportCurrentFolder('pdf', 'share');
           break;
-        case 'create-list':
-          await createList();
-          break;
-        case 'toggle-list':
-          if (list) await toggleList(list);
-          break;
-        case 'edit-list':
-          if (list) await toggleEditList(list);
-          break;
-        case 'play-list':
-          if (list) playList(list);
-          break;
-        case 'play-list-song':
-          if (list && song) playListSong(list, song.id);
-          break;
-        case 'delete-list':
-          if (list) await deleteList(list);
-          break;
-        case 'export-list':
-          if (list) openExportModal(list);
-          break;
-        case 'add-to-list':
-          if (list && song) await addToLibraryList(list, song.id);
-          break;
-        case 'remove-from-list':
-          if (list && index >= 0) await removeListItem(list, index);
-          break;
         default:
           break;
       }
@@ -4991,82 +4557,6 @@ function bindEvents() {
       const msg = String(err && (err.message || err));
       try { window.__lastErr = { action, message: msg, stack: String(err && err.stack || '') }; } catch(e) {}
       toast(msg && msg !== '[object Object]' ? msg : 'Algo deu errado. Tente novamente.', 'error');
-    }
-  });
-
-  main.addEventListener('input', (event) => {
-    const input = event.target.closest('[data-addq]');
-    if (!input) return;
-    const listId = input.dataset.addq;
-    addQ[listId] = input.value;
-    const list = listById(listId);
-    const box = main.querySelector('[data-results="' + listId + '"]');
-    if (list && box) box.innerHTML = addResultsHtml(list);
-  });
-
-  /* Arrastar e soltar para reordenar (funciona com toque e mouse).
-     Só começa pela alça, para não bloquear a rolagem da lista. */
-  main.addEventListener('pointerdown', (event) => {
-    if (dragState) return;
-    const handle = event.target.closest('.drag-handle');
-    if (!handle) return;
-    const row = handle.closest('.row[data-index]');
-    if (!row) return;
-    const container = row.parentElement;
-    const listEl = row.closest('[data-list]');
-    const list = listEl ? listById(listEl.dataset.list) : null;
-    if (!container || !list || editingList !== list.id) return;
-
-    event.preventDefault();
-    dragState = {
-      row,
-      list,
-      container,
-      pointerId: event.pointerId,
-      startY: event.clientY,
-      moved: false
-    };
-    row.classList.add('dragging');
-    document.body.classList.add('dragging-row');
-    try {
-      handle.setPointerCapture(event.pointerId);
-    } catch (err) { /* ignore */ }
-  });
-
-  window.addEventListener('pointermove', (event) => {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    event.preventDefault();
-    if (Math.abs(event.clientY - dragState.startY) > 3) dragState.moved = true;
-
-    const edge = 64;
-    if (event.clientY < edge) window.scrollBy(0, -14);
-    else if (event.clientY > window.innerHeight - edge) window.scrollBy(0, 14);
-
-    const after = dragAfterRow(dragState.container, event.clientY, dragState.row);
-    if (after !== dragState.row.nextElementSibling) {
-      dragState.container.insertBefore(dragState.row, after);
-    }
-  });
-
-  const finishDrag = async (event) => {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    const state = dragState;
-    dragState = null;
-    state.row.classList.remove('dragging');
-    document.body.classList.remove('dragging-row');
-    if (!state.moved) return;
-
-    const orderedIds = Array.from(state.container.querySelectorAll('.row[data-index]'))
-      .map((row) => row.dataset.song);
-    await reorderList(state.list, orderedIds);
-  };
-  window.addEventListener('pointerup', finishDrag);
-  window.addEventListener('pointercancel', finishDrag);
-
-  main.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target.id === 'newListName') {
-      event.preventDefault();
-      createList();
     }
   });
 
@@ -5087,12 +4577,6 @@ function bindEvents() {
       } else if (action === 'delete-file') {
         const song = songById(editingSongId);
         if (song) await deleteFolderFile(song);
-      } else if (action === 'export-zip-download' || action === 'export-zip-share') {
-        const list = listById(button.dataset.list);
-        if (list) await exportListZip(list, action === 'export-zip-download' ? 'download' : 'share');
-      } else if (action === 'export-pdf-download' || action === 'export-pdf-share') {
-        const list = listById(button.dataset.list);
-        if (list) await exportListPdf(list, action === 'export-pdf-download' ? 'download' : 'share');
       } else if (action === 'export-folder-zip-download' || action === 'export-folder-zip-share') {
         await exportCurrentFolder('zip', action === 'export-folder-zip-download' ? 'download' : 'share');
       } else if (action === 'export-folder-pdf-download' || action === 'export-folder-pdf-share') {
@@ -5386,7 +4870,6 @@ function bindEvents() {
     updateWakeLock();
     if (viewerOpen) {
       refreshZoom();
-      if (queueSource === 'list') startPreloadQueue();
     }
   });
 
@@ -5442,12 +4925,6 @@ function registerServiceWorker() {
 
 async function init() {
   bindEvents();
-
-  try {
-    openList = sessionStorage.getItem(OPEN_LIST_KEY) || null;
-  } catch (err) {
-    openList = null;
-  }
 
   const opened = await openDB();
   if (!opened) {
