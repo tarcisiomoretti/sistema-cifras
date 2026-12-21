@@ -14,7 +14,6 @@ const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const DB_NAME = 'cifras';
 const DB_VERSION = 4;
 const THEME_KEY = 'cifras-theme';
-const OPEN_LIST_KEY = 'cifras-open-list';
 const SESSION_KEY = 'cifras-session';
 const SESSION_TTL = 12 * 60 * 60 * 1000; // restaura a sessão por até 12 h
 const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB por arquivo
@@ -32,40 +31,58 @@ let db = null;
 let storageWarningShown = false;
 const mem = {
   songs: new Map(),
-  lists: new Map(),
   files: new Map(),
   texts: new Map(),
   originals: new Map()
 };
 
 let songs = [];
-let lists = [];
 let view = 'lib';
 let q = '';
 let tag = '';
 let sortMode = 'name';
-let openList = null;
-let editingList = null;
 let currentFolderPath = '';
-let folderEntriesCache = { path: null, folders: [], files: [] };
+let activeArea = 'bank';
+let folderEntriesCache = { path: null, area: 'bank', folders: [], files: [] };
 
 function exposeState() {
   window.__state = {
     get view() { return view; },
     get q() { return q; },
     get currentFolderPath() { return currentFolderPath; },
+    get activeArea() { return activeArea; },
     get queue() { return queue.slice(); },
     get qi() { return qi; },
     get queueSource() { return queueSource; },
     get viewerOpen() { return typeof viewerOpen !== 'undefined' ? viewerOpen : false; },
     get activeSongId() { return typeof activeSongId !== 'undefined' ? activeSongId : null; },
   };
-  window.__actions = { pickLibraryFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath, renderLibrary, loadSearchIndex, refreshSearchIndexInBackground };
+  window.__actions = {
+    pickLibraryFolder, pickRootFolder, openFolder, readFolderEntriesForPath, getDirHandleForPath,
+    getDirHandleForAreaPath, readAreaEntries, openAreaFolder, setActiveArea,
+    createRepertoire, deleteRepertoire,
+    addSongToRepertoire, removeSongFromRepertoire, updateRepertoireCopy,
+    renderLibrary, loadSearchIndex, refreshSearchIndexInBackground,
+    rootHandle: (area) => rootHandle(area),
+    loadFile: (song) => loadFile(song),
+    songsSnapshot: () => songs.map((s) => ({
+      id: s.id,
+      rootKey: s.rootKey || (s.folderPath ? 'bank' : 'local'),
+      originId: s.originId || s.id,
+      folderPath: s.folderPath || '',
+      file: s.file || '',
+      name: s.name || '',
+      type: s.type || '',
+      size: Number(s.size) || 0,
+      storage: s.storage || ''
+    })),
+  };
   // Compat for tests/diagnostics (top-level let bindings aren't on window).
   window.viewerOpen = typeof viewerOpen !== 'undefined' ? viewerOpen : false;
   window.queue = queue.slice();
   window.queueSource = queueSource;
   window.currentFolderPath = currentFolderPath;
+  window.activeArea = activeArea;
   window.q = q;
   window.searchIndex = searchIndex;
   window.__preload = {
@@ -75,8 +92,6 @@ function exposeState() {
   };
 }
 
-let dragState = null;
-const addQ = {};
 
 let queue = [];
 let qi = 0;
@@ -141,9 +156,6 @@ function songById(id) {
   return songs.find((song) => song.id === id);
 }
 
-function listById(id) {
-  return lists.find((list) => list.id === id);
-}
 
 function naturalNameCompare(a, b) {
   return String(a || '').localeCompare(String(b || ''), 'pt', { numeric: true, sensitivity: 'base' });
@@ -155,8 +167,8 @@ function parentFolderPath(path) {
   return idx < 0 ? '' : clean.slice(0, idx);
 }
 
-async function getDirHandleForPath(path) {
-  let handle = dirHandle;
+async function getDirHandleForAreaPath(area, path) {
+  let handle = rootHandle(area);
   if (!handle) return null;
   const clean = String(path || '').replace(/^\/+|\/+$/g, '');
   if (!clean) return handle;
@@ -166,17 +178,38 @@ async function getDirHandleForPath(path) {
   return handle;
 }
 
-async function readFolderEntriesForPath(path) {
+async function getDirHandleForPath(path) {
+  return getDirHandleForAreaPath('bank', path);
+}
+
+async function readAreaEntries(area, path) {
   const current = String(path || '').replace(/^\/+|\/+$/g, '');
-  if (!dirHandle) {
-    const files = songs.filter((song) => !song.missing).sort((a, b) => naturalNameCompare(a.name || a.file, b.name || b.file));
-    folderEntriesCache = { path: current, folders: [], files };
+  const root = rootHandle(area);
+  if (!root) {
+    if (area === 'bank') {
+      const files = songs.filter((song) => !song.missing && (song.rootKey || 'bank') !== 'general')
+        .sort((a, b) => naturalNameCompare(a.name || a.file, b.name || b.file));
+      folderEntriesCache = { path: current, area, folders: [], files };
+      return folderEntriesCache;
+    }
+    folderEntriesCache = { path: current, area, folders: [], files: [] };
     return folderEntriesCache;
   }
-  const handle = await getDirHandleForPath(current);
+  const handle = await getDirHandleForAreaPath(area, current);
   if (!handle) return { folders: [], files: [] };
   const folders = [];
   const files = [];
+  if (area === 'general' && !current) {
+    // Raiz da geral: somente diretórios de primeiro nível como repertórios.
+    const repertoires = [];
+    for await (const entry of handle.values()) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.kind === 'directory') repertoires.push({ name: entry.name, path: entry.name, isRepertoire: true });
+    }
+    repertoires.sort((a, b) => naturalNameCompare(a.name, b.name));
+    folderEntriesCache = { path: current, area, folders: [], files: repertoires };
+    return folderEntriesCache;
+  }
   for await (const entry of handle.values()) {
     if (entry.name.startsWith('.')) continue;
     if (entry.kind === 'directory') {
@@ -188,13 +221,13 @@ async function readFolderEntriesForPath(path) {
     const type = fileType(entry.name);
     if (!type) continue;
     const filePath = current ? current + '/' + entry.name : entry.name;
-    let song = songs.find((item) => item.folderPath === filePath);
+    let song = songs.find((item) => item.folderPath === filePath && (item.rootKey || 'bank') === area);
     if (!song) {
       const id = uid();
       song = {
         id, name: entry.name.replace(/\.[^.]+$/, ''), file: entry.name,
         type, size: 0, addedAt: Date.now(), fav: false, artist: '', key: '', tags: [],
-        text: '', folderPath: filePath
+        text: '', folderPath: filePath, rootKey: area
       };
       songs.push(song);
       mem.songs.set(id, song);
@@ -203,28 +236,363 @@ async function readFolderEntriesForPath(path) {
     } else {
       song.missing = false;
       song.file = entry.name;
+      song.rootKey = area;
     }
     files.push(song);
   }
   folders.sort((a, b) => naturalNameCompare(a.name, b.name));
   files.sort((a, b) => naturalNameCompare(a.file || a.name, b.file || b.name));
-  folderEntriesCache = { path: current, folders, files };
+  folderEntriesCache = { path: current, area, folders, files };
   return folderEntriesCache;
 }
 
-function openFolder(path) {
-  const next = String(path || '').replace(/^\/+|\/+$/g, '');
-  if (currentFolderPath && next && !(next === currentFolderPath || next.startsWith(currentFolderPath + '/') || currentFolderPath.startsWith(next + '/'))) {
-    // allow jumping to any known path under root
+async function readFolderEntriesForPath(path) {
+  return readAreaEntries('bank', path);
+}
+
+function isValidRepertoireName(name) {
+  const n = String(name || '').trim();
+  if (!n) return false;
+  if (n.includes('/')) return false;
+  if (n.startsWith('.')) return false;
+  return true;
+}
+
+async function createRepertoire(name) {
+  const raw = String(name || '');
+  const n = raw.trim();
+  if (!isValidRepertoireName(n)) {
+    const err = new Error('INVALID_NAME');
+    err.code = 'INVALID_NAME';
+    throw err;
   }
-  currentFolderPath = next;
+  const ok = await ensureRootPermission('general');
+  if (!ok || !rootHandle('general')) {
+    const err = new Error('NO_GENERAL_ROOT');
+    err.code = 'NO_GENERAL_ROOT';
+    throw err;
+  }
+  const entries = await readAreaEntries('general', '');
+  const exists = (entries.files || []).some((r) => r && r.isRepertoire && r.name === n);
+  if (exists) {
+    const err = new Error('ALREADY_EXISTS');
+    err.code = 'ALREADY_EXISTS';
+    throw err;
+  }
+  // create only after checagem
+  const root = rootHandle('general');
+  await root.getDirectoryHandle(n, { create: true });
+  currentFolderPath = n;
+  activeArea = 'general';
+  await renderLibrary();
+  saveSession();
+  return { name: n, path: n };
+}
+
+async function deleteRepertoire(path) {
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  if (!clean || clean.includes('/') || clean.startsWith('.')) {
+    const err = new Error('INVALID_NAME');
+    err.code = 'INVALID_NAME';
+    throw err;
+  }
+  const ok = await ensureRootPermission('general');
+  if (!ok) {
+    const err = new Error('NO_GENERAL_ROOT');
+    err.code = 'NO_GENERAL_ROOT';
+    throw err;
+  }
+  const dir = await getDirHandleForAreaPath('general', clean);
+  if (!dir) {
+    const err = new Error('NOT_FOUND');
+    err.code = 'NOT_FOUND';
+    throw err;
+  }
+  // Collect real entries (files/dirs) up to depth 12
+  async function walk(handle, prefix, depth, out) {
+    if (depth > 12) { out.push(prefix + '/*'); return; }
+    for await (const entry of handle.values()) {
+      const p = prefix ? prefix + '/' + entry.name : entry.name;
+      if (entry.kind === 'file') out.push(p);
+      else if (entry.kind === 'directory') {
+        out.push(p + '/');
+        await walk(entry, p, depth + 1, out);
+      }
+    }
+  }
+  const real = [];
+  await walk(dir, clean, 1, real);
+  const realFiles = real.filter((p) => !p.endsWith('/'));
+  // Only records created as explicit copies by the app count as known.
+  // readAreaEntries() synthesizes in-memory records for arbitrary files while
+  // navigating; those must not become "known" for deletion safety.
+  const known = new Set(
+    songs
+      .filter((s) => (s.rootKey || 'bank') === 'general' && s.source === 'repertoire' && typeof s.folderPath === 'string' && s.folderPath.startsWith(clean + '/'))
+      .map((s) => String(s.folderPath))
+  );
+  const unknown = [];
+  // any real file without a matching registered copy record is unknown
+  for (const p of realFiles) {
+    if (!known.has(p)) unknown.push(p);
+  }
+  // any real directory that is not on the path to any known file is suspicious
+  for (const p of real) {
+    if (!p.endsWith('/')) continue;
+    const dirPath = p.slice(0, -1);
+    const hasKnownInside = Array.from(known).some((k) => k === dirPath || k.startsWith(dirPath + '/'));
+    if (!hasKnownInside) unknown.push(dirPath);
+  }
+  if (unknown.length) {
+    const err = new Error('UNKNOWN_FILES');
+    err.code = 'UNKNOWN_FILES';
+    err.files = unknown;
+    throw err;
+  }
+
+  // safe to delete: remove registered files then directories bottom-up
+  const toRemove = songs.filter((s) => (s.rootKey || 'bank') === 'general' && s.source === 'repertoire' && typeof s.folderPath === 'string' && (s.folderPath === clean || s.folderPath.startsWith(clean + '/')));
+  let removed = 0;
+  async function removeKnownFiles(handle, prefix, depth) {
+    if (depth > 12) return;
+    const dirs = [];
+    for await (const entry of handle.values()) {
+      const p = prefix ? prefix + '/' + entry.name : entry.name;
+      if (entry.kind === 'file') {
+        if (known.has(p)) { await handle.removeEntry(entry.name); removed++; }
+      } else if (entry.kind === 'directory') {
+        dirs.push({ name: entry.name, handle: entry, path: p });
+      }
+    }
+    for (const d of dirs) {
+      await removeKnownFiles(d.handle, d.path, depth + 1);
+      try { await handle.removeEntry(d.name); } catch (e) { try { await handle.removeEntry(d.name, { recursive: false }); } catch (_) {} }
+    }
+  }
+  await removeKnownFiles(dir, clean, 1);
+  // finally remove the repertoire directory itself
+  const root = rootHandle('general');
+  try { await root.removeEntry(clean); } catch (e) {
+    try { await root.removeEntry(clean, { recursive: false }); } catch (_) { /* best effort */ }
+  }
+  // remove song records
+  const removeIds = new Set(toRemove.map((s) => s.id));
+  if (removeIds.size) {
+    songs = songs.filter((s) => !removeIds.has(s.id));
+    for (const id of removeIds) {
+      try { await deleteOne('songs', id); } catch (_) { /* best effort */ }
+      try { mem.songs.delete(id); mem.texts.delete(id); } catch (_) { /* ignore */ }
+    }
+  }
+  if (currentFolderPath === clean || currentFolderPath.startsWith(clean + '/')) {
+    currentFolderPath = '';
+  }
   render();
+  saveSession();
+  return { removed };
+}
+
+
+/* ---------- cópias em repertórios (pasta geral) ---------- */
+const removedCopies = new Map();
+
+function copyError(code, message) {
+  const err = new Error(message || code);
+  err.code = code;
+  return err;
+}
+
+async function getFileHandleForAreaPath(area, path) {
+  const clean = String(path || '').replace(/^\/+|\/+$/g, '');
+  const idx = clean.lastIndexOf('/');
+  const parent = idx < 0 ? '' : clean.slice(0, idx);
+  const name = idx < 0 ? clean : clean.slice(idx + 1);
+  if (!name) return null;
+  const dir = await getDirHandleForAreaPath(area, parent);
+  if (!dir) return null;
+  try {
+    return await dir.getFileHandle(name);
+  } catch (err) {
+    return null;
+  }
+}
+
+function nextCopyName(folderEntries, desiredName) {
+  const names = new Set((folderEntries || []).map((entry) =>
+    String(typeof entry === 'string' ? entry : (entry && (entry.name || entry.file)) || '')));
+  const wanted = String(desiredName || 'cifra.pdf');
+  if (!names.has(wanted)) return wanted;
+  const dot = wanted.lastIndexOf('.');
+  const base = dot > 0 ? wanted.slice(0, dot) : wanted;
+  const ext = dot > 0 ? wanted.slice(dot) : '';
+  for (let n = 2; n < 1000; n++) {
+    const candidate = base + ' (' + n + ')' + ext;
+    if (!names.has(candidate)) return candidate;
+  }
+  throw copyError('TOO_MANY_COPIES');
+}
+
+async function writeCopyFile(dir, name, file) {
+  const handle = await dir.getFileHandle(name, { create: true });
+  const writable = await handle.createWritable();
+  await writable.write(file);
+  if (typeof writable.close === 'function') await writable.close();
+  const stored = await handle.getFile();
+  return { handle, stored };
+}
+
+function originForCopy(song) {
+  if (!song) return null;
+  if (song.rootKey === 'general' && song.originId) return songById(song.originId) || song;
+  return song;
+}
+
+async function addSongToRepertoire(songId, repertoirePath) {
+  const source = originForCopy(songById(songId));
+  if (!source) throw copyError('SOURCE_MISSING');
+  const file = await loadFile(source, { fresh: true });
+  if (!file) throw copyError('SOURCE_MISSING');
+
+  const ok = await ensureRootPermission('general');
+  if (!ok || !rootHandle('general')) throw copyError('NO_GENERAL_ROOT');
+  const clean = String(repertoirePath || '').replace(/^\/+|\/+$/g, '');
+  const dir = await getDirHandleForAreaPath('general', clean);
+  if (!dir) throw copyError('NOT_FOUND');
+
+  const entries = [];
+  for await (const entry of dir.values()) entries.push(entry);
+  const name = nextCopyName(entries, source.file || source.name || file.name);
+  const { stored } = await writeCopyFile(dir, name, file);
+  const filePath = clean ? clean + '/' + name : name;
+  const copy = {
+    id: uid(), name: source.name || name.replace(/\.[^.]+$/, ''), file: name,
+    type: source.type || fileType(name), size: stored.size,
+    addedAt: Date.now(), fav: false, artist: source.artist || '', key: source.key || '',
+    tags: Array.from(source.tags || []), text: source.text || '',
+    folderPath: filePath, rootKey: 'general', originId: source.id, source: 'repertoire',
+    storage: 'folder', missing: false,
+    copyModified: stored.lastModified, copySize: stored.size
+  };
+  buildHay(copy);
+  songs.push(copy);
+  await saveMeta(copy);
+  activeArea = 'general';
+  currentFolderPath = clean;
+  render();
+  saveSession();
+  return copy;
+}
+
+async function removeSongFromRepertoire(songId, options = {}) {
+  const copy = songById(songId) || removedCopies.get(songId);
+  if (!copy || copy.rootKey !== 'general') throw copyError('NOT_FOUND');
+  const filePath = String(copy.folderPath || '');
+  const handle = await getFileHandleForAreaPath('general', filePath);
+  let current = null;
+  try { current = handle ? await handle.getFile() : null; } catch (err) { current = null; }
+  const undoAvailable = Boolean(current &&
+    Number(copy.copySize == null ? copy.size : copy.copySize) === Number(current.size) &&
+    Number(copy.copyModified || 0) === Number(current.lastModified || 0));
+
+  if (handle && current) {
+    const idx = filePath.lastIndexOf('/');
+    const name = idx < 0 ? filePath : filePath.slice(idx + 1);
+    const parent = await getDirHandleForAreaPath('general', idx < 0 ? '' : filePath.slice(0, idx));
+    if (parent) {
+      try { await parent.removeEntry(name); } catch (err) { /* arquivo já ausente */ }
+    }
+  }
+  songs = songs.filter((item) => item.id !== copy.id);
+  try { await deleteOne('songs', copy.id); } catch (err) { /* segue */ }
+  try { mem.songs.delete(copy.id); mem.texts.delete(copy.id); mem.files.delete(copy.id); } catch (err) { /* segue */ }
+  removedCopies.set(copy.id, copy);
+
+  if (options.undo && undoAvailable) {
+    const origin = originForCopy(copy);
+    const file = origin ? await loadFile(origin, { fresh: true }) : null;
+    if (file) {
+      const idx = filePath.lastIndexOf('/');
+      const name = idx < 0 ? filePath : filePath.slice(idx + 1);
+      const parent = await getDirHandleForAreaPath('general', idx < 0 ? '' : filePath.slice(0, idx));
+      if (parent) {
+        const { stored } = await writeCopyFile(parent, name, file);
+        const restored = { ...copy, size: stored.size, copySize: stored.size, copyModified: stored.lastModified, missing: false };
+        buildHay(restored);
+        songs.push(restored);
+        await saveMeta(restored);
+        removedCopies.delete(copy.id);
+      }
+    }
+  }
+  render();
+  saveSession();
+  return { removed: true, undoAvailable };
+}
+
+async function updateRepertoireCopy(songId) {
+  const copy = songById(songId);
+  if (!copy || copy.rootKey !== 'general') throw copyError('NOT_FOUND');
+  const origin = originForCopy(copy);
+  const file = origin ? await loadFile(origin, { fresh: true }) : null;
+  if (!file) throw copyError('SOURCE_MISSING');
+  const handle = await getFileHandleForAreaPath('general', copy.folderPath);
+  if (!handle) throw copyError('NOT_FOUND');
+  const writable = await handle.createWritable();
+  await writable.write(file);
+  if (typeof writable.close === 'function') await writable.close();
+  const stored = await handle.getFile();
+  copy.size = stored.size;
+  copy.copySize = stored.size;
+  copy.copyModified = stored.lastModified;
+  copy.missing = false;
+  await saveMeta(copy);
+  render();
+  return copy;
+}
+
+function openAreaFolder(area, path) {
+  const next = String(path || '').replace(/^\/+|\/+$/g, '');
+  if (area !== 'bank' && area !== 'general') return Promise.resolve();
+  activeArea = area;
+  // validate relative path stays within area (no .. / absolute)
+  if (next.split('/').some((p) => p === '..' || p === '.')) {
+    currentFolderPath = '';
+  } else {
+    currentFolderPath = next;
+  }
+  render();
+  saveSession();
+  return Promise.resolve();
+}
+
+function setActiveArea(area) {
+  return openAreaFolder(area, '');
+}
+
+function openFolder(path) {
+  return openAreaFolder(activeArea, path);
 }
 
 function openFromFolder(song, folderFiles) {
   queue = folderFiles.map((item) => item.id);
   qi = Math.max(0, queue.indexOf(song.id));
   queueSource = 'folder';
+  openViewer();
+}
+
+function openFromRepertoire(song, folderFiles) {
+  const copies = (folderFiles || [])
+    .filter((item) => item && !item.isRepertoire && !item.missing &&
+      (item.rootKey || 'bank') === 'general')
+    .slice()
+    .sort((a, b) => naturalNameCompare(a.name || a.file, b.name || b.file));
+  queue = copies.map((item) => item.id);
+  qi = queue.indexOf(song.id);
+  if (qi < 0) {
+    queue = [song.id];
+    qi = 0;
+  }
+  queueSource = 'repertoire';
   openViewer();
 }
 
@@ -408,7 +776,7 @@ function historyState() {
 function pushNav(layer, extra) {
   const depth = (Number(historyState().depth) || 0) + 1;
   try {
-    history.pushState(Object.assign({ cifras: layer, depth, view, openList: openList || null, t: Date.now() }, extra || {}), '');
+    history.pushState(Object.assign({ cifras: layer, depth, view, t: Date.now() }, extra || {}), '');
   } catch (err) { /* ignore */ }
 }
 
@@ -427,26 +795,13 @@ function initHistory() {
 
 function viewFromState(state) {
   if (!state) return view;
-  return state.view === 'lists' || state.view === 'lib' ? state.view : view;
+  return state.view === 'lib' ? 'lib' : view;
 }
 
-/* Troca de aba sincronizada com o histórico: voltar de Repertórios leva à
-   Biblioteca em vez de fechar o app. */
-function setView(next, options = {}) {
-  if (next !== 'lib' && next !== 'lists') return;
-  const changed = view !== next;
-  view = next;
-  if (changed) render();
-  if (options.fromHistory) return;
-  if (next === 'lists') {
-    if (changed) pushNav('tab', { view: 'lists' });
-  } else {
-    const depth = Number(historyState().depth) || 0;
-    if (depth > 0) {
-      navSkipGuard++;
-      try { history.go(-depth); } catch (err) { navSkipGuard--; }
-    }
-  }
+function setView(next) {
+  if (next !== 'lib' || view === 'lib') return;
+  view = 'lib';
+  render();
   saveSession();
 }
 
@@ -462,7 +817,7 @@ function handlePopState() {
     return;
   }
 
-  const hadLayers = viewerOpen || view !== 'lib' || Boolean(openList) ||
+  const hadLayers = viewerOpen || view !== 'lib' ||
     $('#modal').classList.contains('show') ||
     ($('#viewerMenu') && !$('#viewerMenu').hidden);
 
@@ -482,6 +837,11 @@ function handlePopState() {
   if (!hadLayers && target === 'root') {
     if (currentFolderPath) {
       openFolder(parentFolderPath(currentFolderPath));
+      pushNav('root', { view });
+      return;
+    }
+    if (activeArea === 'general') {
+      setActiveArea('bank');
       pushNav('root', { view });
       return;
     }
@@ -505,18 +865,6 @@ function applyHistoryState(state) {
   const wantedView = viewFromState(state);
   if (wantedView !== view) {
     view = wantedView;
-    render();
-  }
-  if (state.openList && listById(state.openList)) {
-    if (openList !== state.openList) {
-      openList = state.openList;
-      rememberOpenList();
-      render();
-    }
-  } else if (openList) {
-    openList = null;
-    editingList = null;
-    rememberOpenList();
     render();
   }
 }
@@ -564,10 +912,9 @@ function saveSession() {
     q,
     tag,
     sortMode,
-    openList,
-    editingList,
     zoom,
     invert,
+    activeArea,
     folderPath: currentFolderPath,
     viewer
   };
@@ -581,14 +928,19 @@ function saveSessionSoon() {
 
 function applySessionUi(session) {
   if (!session) return;
-  if (session.view === 'lists' || session.view === 'lib') view = session.view;
+  if (session.view === 'lib') view = 'lib';
   if (typeof session.q === 'string') q = session.q;
   if (typeof session.tag === 'string') tag = session.tag;
   if (['name', 'recent', 'artist', 'type'].includes(session.sortMode)) sortMode = session.sortMode;
   if (Number.isFinite(session.zoom)) zoom = Math.max(0.5, Math.min(3, session.zoom));
   invert = Boolean(session.invert);
-  if (session.openList && listById(session.openList)) openList = session.openList;
-  if (session.editingList && session.editingList === openList) editingList = session.editingList;
+  // Sessões antigas não têm activeArea: voltam ao banco.
+  activeArea = session.activeArea === 'general' ? 'general' : 'bank';
+  const savedPath = typeof session.folderPath === 'string'
+    ? session.folderPath
+    : (typeof session.currentFolderPath === 'string' ? session.currentFolderPath : '');
+  const clean = String(savedPath).replace(/^\/+|\/+$/g, '');
+  currentFolderPath = clean.split('/').some((part) => part === '..' || part === '.') ? '' : clean;
 }
 
 async function restoreViewerSession(session) {
@@ -598,7 +950,7 @@ async function restoreViewerSession(session) {
   queue = ordered;
   qi = Math.max(0, Math.min(ordered.length - 1, Number(session.viewer.qi) || 0));
   const src = session.viewer.source;
-  queueSource = (src === 'list' || src === 'folder' || src === 'search' || src === 'library') ? src : 'library';
+  queueSource = (src === 'folder' || src === 'repertoire' || src === 'search' || src === 'library') ? src : 'library';
   await openViewer({
     scrollTop: Number(session.viewer.scrollTop) || 0,
     scrollLeft: Number(session.viewer.scrollLeft) || 0
@@ -713,9 +1065,10 @@ function ensureSongFromIndexEntry(path, entry) {
 
 async function loadSearchIndex() {
   searchIndex = { versao: 1, geradoEm: 0, entradas: {} };
-  if (!dirHandle) return searchIndex;
+  const bank = rootHandle('bank');
+  if (!bank) return searchIndex;
   try {
-    const handle = await dirHandle.getFileHandle(INDEX_FILENAME);
+    const handle = await bank.getFileHandle(INDEX_FILENAME);
     const file = await handle.getFile();
     const text = await file.text();
     const parsed = JSON.parse(text);
@@ -731,23 +1084,25 @@ async function loadSearchIndex() {
 }
 
 async function writeSearchIndex(index) {
-  if (!dirHandle) return false;
+  const bank = rootHandle('bank');
+  if (!bank) return false;
   const payload = JSON.stringify(index);
   const tmpName = INDEX_FILENAME + '.tmp';
-  const tmp = await dirHandle.getFileHandle(tmpName, { create: true });
+  const tmp = await bank.getFileHandle(tmpName, { create: true });
   const writable = await tmp.createWritable();
   await writable.write(payload);
   await writable.close();
   // overwrite final
-  const finalHandle = await dirHandle.getFileHandle(INDEX_FILENAME, { create: true });
+  const finalHandle = await bank.getFileHandle(INDEX_FILENAME, { create: true });
   const fw = await finalHandle.createWritable();
   await fw.write(payload);
   await fw.close();
-  try { await dirHandle.removeEntry(tmpName); } catch (err) { /* ignore */ }
+  try { await bank.removeEntry(tmpName); } catch (err) { /* ignore */ }
   return true;
 }
 
 function indexedEntryFor(song) {
+  if (song && song.rootKey === 'general') return song;
   const path = song && song.folderPath ? song.folderPath : '';
   const entry = path && searchIndex && searchIndex.entradas ? searchIndex.entradas[path] : null;
   if (!entry) return song;
@@ -764,14 +1119,15 @@ function indexedEntryFor(song) {
 }
 
 async function refreshSearchIndexInBackground() {
-  if (!dirHandle || indexRefreshRunning) return { changed: 0, skipped: 0 };
+  const bank = rootHandle('bank');
+  if (!bank || indexRefreshRunning) return { changed: 0, skipped: 0 };
   indexRefreshRunning = true;
   try { window.indexRefreshRunning = true; } catch (err) {}
   try {
     const loaded = searchIndex && searchIndex.entradas ? searchIndex : await loadSearchIndex();
     const oldEntries = loaded.entradas || {};
     const files = [];
-    await collectFolderFiles(dirHandle, '', 0, files);
+    await collectFolderFiles(bank, '', 0, files);
     const nextEntries = {};
     let changed = 0;
     let scanned = 0;
@@ -1011,7 +1367,7 @@ function metaOf(song) {
 }
 
 /* ============================================================
-   Pasta das cifras: a pasta escolhida no tablet vira a biblioteca.
+   Pastas das cifras: banco (leitura/indexação) e geral (repertórios).
    O app só LÊ os arquivos; nada é copiado, movido ou apagado.
    ============================================================ */
 const LIBRARY_DIR_KEY = 'cifras-pasta';
@@ -1019,13 +1375,32 @@ const OLD_DIR_KEY = 'cifras-dir';
 const HIDDEN_KEY = 'cifras-ocultas';
 const MAX_FOLDER_FILES = 5000;
 const MAX_FOLDER_DEPTH = 12;
+const ROOT_CONFIG = {
+  bank: { key: 'bank', pickerId: 'cifras-banco', label: 'Banco' },
+  general: { key: 'general', pickerId: 'cifras-geral', label: 'Geral' }
+};
 
-let dirHandle = null;          // FileSystemDirectoryHandle com acesso liberado
-let pendingDirHandle = null;   // pasta salva que ainda precisa de permissão
+let bankHandle = null;
+let generalHandle = null;
+let pendingBankHandle = null;
+let pendingGeneralHandle = null;
 let folderScanning = false;
 let folderIndexing = false;
 let backupTimer = 0;
 const indexingIds = new Set();
+
+function rootState(area) {
+  if (area === 'general') return { get handle() { return generalHandle; }, set handle(v) { generalHandle = v; }, get pending() { return pendingGeneralHandle; }, set pending(v) { pendingGeneralHandle = v; } };
+  return { get handle() { return bankHandle; }, set handle(v) { bankHandle = v; }, get pending() { return pendingBankHandle; }, set pending(v) { pendingBankHandle = v; } };
+}
+function setRootHandle(area, handle) { if (area === 'general') generalHandle = handle; else bankHandle = handle; }
+function setPendingRootHandle(area, handle) { if (area === 'general') pendingGeneralHandle = handle; else pendingBankHandle = handle; }
+function getRootHandle(area) { return area === 'general' ? generalHandle : bankHandle; }
+function getPendingRootHandle(area) { return area === 'general' ? pendingGeneralHandle : pendingBankHandle; }
+
+function rootHandle(area) {
+  return getRootHandle(area) || null;
+}
 
 function scheduleBackup() {
   clearTimeout(backupTimer);
@@ -1056,58 +1431,68 @@ function setFolderEnabled(on) {
 }
 
 /* O handle não vai para o localStorage; guardamos no IndexedDB. */
-async function saveDirHandle(handle) {
+async function saveRootHandle(area, handle) {
   try {
     if (!db) return;
-    await tx(['handles'], 'readwrite', (stores) => req(stores[0].put(handle, 'library')));
+    await tx(['handles'], 'readwrite', (stores) => req(stores[0].put(handle, area)));
   } catch (err) { /* alguns navegadores recusam guardar o handle */ }
 }
 
-async function restoreDirHandle() {
-  if (dirHandle) return dirHandle;
-  if (!folderEnabled()) return null;
+async function saveDirHandle(handle) { return saveRootHandle('bank', handle); }
+
+async function restoreRootHandle(area) {
+  const existing = getRootHandle(area);
+  if (existing) return existing;
+  if (area === 'bank' && !folderEnabled()) return null;
 
   try {
     if (!db) return null;
-    let handle = await getOne('handles', 'library');
-    if (!handle) handle = await getOne('handles', 'dir');
+    let handle = await getOne('handles', area);
+    if (!handle && area === 'bank') handle = await getOne('handles', 'library');
+    if (!handle && area === 'bank') handle = await getOne('handles', 'dir');
     if (!handle) return null;
 
     const permission = await handle.queryPermission({ mode: 'readwrite' });
     if (permission === 'granted') {
-      dirHandle = handle;
-      pendingDirHandle = null;
+      setRootHandle(area, handle);
+      setPendingRootHandle(area, null);
     } else if (permission === 'prompt') {
-      pendingDirHandle = handle;
+      setPendingRootHandle(area, handle);
     } else {
       return null;
     }
-    if (!(await getOne('handles', 'library'))) await saveDirHandle(handle);
-    setFolderEnabled(true);
-    return dirHandle || handle;
+    // Migração read-only: adota library/dir sem apagar a chave antiga.
+    if (area === 'bank') {
+      if (!(await getOne('handles', 'bank'))) await saveRootHandle('bank', handle);
+      setFolderEnabled(true);
+    }
+    return getRootHandle(area) || handle;
   } catch (err) {
     console.warn('Não foi possível revincular a pasta das cifras.', err);
     return null;
   }
 }
 
-async function ensureFolderPermission() {
-  if (dirHandle) {
+async function restoreDirHandle() { return restoreRootHandle('bank'); }
+
+async function ensureRootPermission(area) {
+  const current = getRootHandle(area);
+  if (current) {
     try {
-      if (await dirHandle.queryPermission({ mode: 'readwrite' }) === 'granted') return true;
+      if (await current.queryPermission({ mode: 'readwrite' }) === 'granted') return true;
     } catch (err) { /* tenta pedir de novo */ }
   }
 
-  const handle = pendingDirHandle || dirHandle;
+  const handle = getPendingRootHandle(area) || current;
   if (!handle) return false;
 
   try {
     const asked = await handle.requestPermission({ mode: 'readwrite' });
     if (asked === 'granted') {
-      dirHandle = handle;
-      pendingDirHandle = null;
-      setFolderEnabled(true);
-      await saveDirHandle(handle);
+      setRootHandle(area, handle);
+      setPendingRootHandle(area, null);
+      await saveRootHandle(area, handle);
+      if (area === 'bank') setFolderEnabled(true);
       return true;
     }
   } catch (err) {
@@ -1116,27 +1501,31 @@ async function ensureFolderPermission() {
   return false;
 }
 
-async function pickLibraryFolder() {
+async function ensureFolderPermission() { return ensureRootPermission('bank'); }
+
+async function pickRootFolder(area) {
   if (!folderSupported()) {
     toast('Este navegador não deixa escolher uma pasta. Use “Importar arquivos”.', 'error');
     return false;
   }
+  const cfg = ROOT_CONFIG[area] || ROOT_CONFIG.bank;
   try {
     let handle;
     try {
-      handle = await window.showDirectoryPicker({ id: 'cifras', mode: 'readwrite', startIn: 'documents' });
+      handle = await window.showDirectoryPicker({ id: cfg.pickerId, mode: 'readwrite', startIn: 'documents' });
     } catch (err) {
       if (err && err.name === 'AbortError') return false;
       // Navegadores mais antigos não aceitam as opções.
       handle = await window.showDirectoryPicker();
     }
-    dirHandle = handle;
-    pendingDirHandle = null;
-    setFolderEnabled(true);
-    await saveDirHandle(handle);
-
-    // Compatibilidade: não restauramos cifras-backup.json automaticamente.
-    // O índice oficial é .cifras-indice.json; backups antigos permanecem na pasta.
+    setRootHandle(area, handle);
+    setPendingRootHandle(area, null);
+    await saveRootHandle(area, handle);
+    if (area === 'bank') {
+      setFolderEnabled(true);
+      // Compatibilidade: não restauramos cifras-backup.json automaticamente.
+      // O índice oficial é .cifras-indice.json; backups antigos permanecem na pasta.
+    }
     return true;
   } catch (err) {
     if (err && err.name === 'AbortError') return false;
@@ -1146,16 +1535,22 @@ async function pickLibraryFolder() {
   }
 }
 
-async function forgetLibraryFolder() {
-  dirHandle = null;
-  pendingDirHandle = null;
-  setFolderEnabled(false);
+async function pickLibraryFolder() { return pickRootFolder('bank'); }
+
+async function forgetRootFolder(area) {
+  setRootHandle(area, null);
+  setPendingRootHandle(area, null);
   try {
-    await deleteOne('handles', 'library');
-    await deleteOne('handles', 'dir');
-    await clearFolderIndex();
+    await deleteOne('handles', area);
+    // library/dir são fontes de migração legadas read-only: não apagar.
+    if (area === 'bank') {
+      setFolderEnabled(false);
+      await clearFolderIndex();
+    }
   } catch (err) { /* ignore */ }
 }
+
+async function forgetLibraryFolder() { return forgetRootFolder('bank'); }
 
 function hiddenPaths() {
   try {
@@ -1180,12 +1575,20 @@ function hideFolderPath(path) {
   setHiddenPaths(list);
 }
 
-async function getFileByPath(path) {
-  if (!dirHandle || !path) return null;
+function songRootHandle(song) {
+  const key = song && song.rootKey;
+  if (key === 'general' || key === 'bank') return rootHandle(key);
+  if (key === 'local') return null; // importações ficam só no IndexedDB
+  return rootHandle('bank'); // registros antigos sem rootKey vinham do banco
+}
+
+async function getFileByPath(path, rootKey = 'bank') {
+  const root = rootHandle(rootKey === 'general' ? 'general' : 'bank');
+  if (!root || !path) return null;
   const parts = String(path).split('/').filter(Boolean);
   if (!parts.length) return null;
   try {
-    let folder = dirHandle;
+    let folder = root;
     for (let index = 0; index < parts.length - 1; index++) {
       folder = await folder.getDirectoryHandle(parts[index]);
     }
@@ -1211,14 +1614,15 @@ async function clearOriginalBackup() { return null; }
 async function moveOriginalBackup() { return null; }
 
 /* Procura pelo nome/tamanho quando o caminho guardado no backup está velho. */
-async function findFolderFileByMeta(song) {
-  if (!dirHandle || !song) return null;
+async function findFolderFileByMeta(song, rootKey = 'bank') {
+  const root = songRootHandle(song) || rootHandle(rootKey === 'general' ? 'general' : 'bank');
+  if (!root || !song) return null;
   const wantedName = song.file || String(song.folderPath || '').split('/').pop();
   if (!wantedName) return null;
   const wanted = comparableName(wantedName);
   let items;
   try {
-    items = await collectFolderFiles(dirHandle, '', 0, []);
+    items = await collectFolderFiles(root, '', 0, []);
   } catch (err) {
     return null;
   }
@@ -1242,22 +1646,20 @@ async function loadFile(song, options = {}) {
   if (!song) return null;
   const fresh = !!options.fresh;
   if (!fresh && preloadedFiles.has(song.id)) return preloadedFiles.get(song.id);
-  const hadFolder = Boolean(dirHandle);
-  if (song.folderPath && !dirHandle) {
+  const rootKey = song.rootKey === 'general' ? 'general' : 'bank';
+  let root = songRootHandle(song);
+  if (song.folderPath && !root && rootKey === 'bank') {
     // Depois de reiniciar/reinstalar, o navegador pode deixar a pasta apenas
     // com permissão "prompt". A abertura da cifra é um gesto do usuário,
     // então aproveitamos para pedir o acesso antes de dizer que sumiu.
     await restoreDirHandle();
-    if (!dirHandle && pendingDirHandle) await ensureFolderPermission();
+    if (!rootHandle('bank') && pendingBankHandle) await ensureFolderPermission();
+    root = songRootHandle(song);
   }
-  if (!hadFolder && dirHandle && song.folderPath) {
-    // A pasta acabou de ser reconectada. Não re-sincroniza toda a biblioteca
-    // automaticamente ao abrir um arquivo; use "Atualizar lista" se precisar.
-  }
-  if (song.folderPath && dirHandle) {
-    const file = await getFileByPath(song.folderPath);
+  if (song.folderPath && root) {
+    const file = await getFileByPath(song.folderPath, rootKey);
     if (file) return file;
-    const found = await findFolderFileByMeta(song);
+    const found = await findFolderFileByMeta(song, rootKey);
     if (found) {
       song.folderPath = found.path;
       song.missing = false;
@@ -1265,10 +1667,10 @@ async function loadFile(song, options = {}) {
       return found.file;
     }
   }
-  if (song.storage === 'folder' && dirHandle && song.file) {
+  if (song.storage === 'folder' && root && song.file) {
     // Compatibilidade com arquivos gravados na raiz da pasta por versões antigas.
     try {
-      const handle = await dirHandle.getFileHandle(song.file);
+      const handle = await root.getFileHandle(song.file);
       const file = await handle.getFile();
       if (file) return file;
     } catch (err) { /* segue para o IndexedDB */ }
@@ -1313,34 +1715,20 @@ async function saveMeta(song) {
 }
 
 async function deleteSongRecord(id) {
-  const affected = lists.filter((list) => list.items.includes(id));
-  const updatedLists = affected.map((list) => ({
-    ...list,
-    items: list.items.filter((item) => item !== id),
-    updatedAt: Date.now()
-  }));
-
   if (!db) {
     mem.songs.delete(id);
     mem.files.delete(id);
     mem.texts.delete(id);
     mem.originals.delete(id);
-    for (const list of updatedLists) mem.lists.set(list.id, list);
-    return updatedLists;
+    return;
   }
 
-  await tx(['songs', 'files', 'texts', 'originals', 'lists'], 'readwrite', (stores) => {
-    const ops = [
-      req(stores[0].delete(id)),
-      req(stores[1].delete(id)),
-      req(stores[2].delete(id)),
-      req(stores[3].delete(id))
-    ];
-    for (const list of updatedLists) ops.push(req(stores[4].put(list)));
-    return Promise.all(ops);
-  });
-
-  return updatedLists;
+  await tx(['songs', 'files', 'texts', 'originals'], 'readwrite', (stores) => Promise.all([
+    req(stores[0].delete(id)),
+    req(stores[1].delete(id)),
+    req(stores[2].delete(id)),
+    req(stores[3].delete(id))
+  ]));
 }
 
 async function readFolderEntries(folder) {
@@ -1383,7 +1771,7 @@ async function scanLibraryFolder(options = {}) {
     if (!options.silent) toast('A pasta já está sendo lida.', 'error');
     return null;
   }
-  if (!dirHandle) {
+  if (!bankHandle) {
     const restored = await restoreDirHandle();
     if (!restored) {
       if (!options.silent) openFolderModal();
@@ -1442,10 +1830,10 @@ async function scanLibraryFolder(options = {}) {
   };
 
   try {
-    if (options.silent && dirHandle) {
+    if (options.silent && bankHandle) {
       try {
         cachedIndex = await getFolderIndex();
-        if (cachedIndex && cachedIndex.dirName === dirHandle.name && Array.isArray(cachedIndex.entries) && cachedIndex.entries.length) {
+        if (cachedIndex && cachedIndex.dirName === bankHandle.name && Array.isArray(cachedIndex.entries) && cachedIndex.entries.length) {
           usedCache = true;
           setProgress(0.1, 'Verificando com índice da pasta…');
           for (const entry of cachedIndex.entries) {
@@ -1459,8 +1847,8 @@ async function scanLibraryFolder(options = {}) {
     }
 
     if (!usedCache) {
-      setProgress(0.05, 'Lendo a pasta ' + dirHandle.name + '…');
-      const items = await collectFolderFiles(dirHandle, '', 0, []);
+      setProgress(0.05, 'Lendo a pasta ' + bankHandle.name + '…');
+      const items = await collectFolderFiles(bankHandle, '', 0, []);
       if (items.length >= MAX_FOLDER_FILES) limitReached = true;
       const scannedPaths = new Set(items.map((item) => comparablePath(item.path)));
 
@@ -1570,9 +1958,9 @@ async function scanLibraryFolder(options = {}) {
       }
       }
 
-      if (!options.silent && dirHandle) {
+      if (!options.silent && bankHandle) {
         try {
-          await saveFolderIndex({ dirName: dirHandle.name, scannedAt: Date.now(), entries: indexEntries });
+          await saveFolderIndex({ dirName: bankHandle.name, scannedAt: Date.now(), entries: indexEntries });
         } catch (err) { /* ignore */ }
       }
     } else if (usedCache && cachedIndex) {
@@ -1695,7 +2083,7 @@ async function indexFolderTexts() {
     toast('A preparação da busca já está em andamento.', 'error');
     return;
   }
-  if (!dirHandle && !(await restoreDirHandle())) {
+  if (!bankHandle && !(await restoreDirHandle())) {
     toast('Escolha a pasta das cifras primeiro.', 'error');
     return;
   }
@@ -1758,9 +2146,9 @@ function base64ToBlob(base64, mimeType = 'application/octet-stream') {
 }
 
 async function writeFileToFolder(filename, content) {
-  if (!dirHandle) return null;
+  if (!bankHandle) return null;
   try {
-    const handle = await dirHandle.getFileHandle(filename, { create: true });
+    const handle = await bankHandle.getFileHandle(filename, { create: true });
     const writable = await handle.createWritable();
     await writable.write(content);
     await writable.close();
@@ -1772,10 +2160,10 @@ async function writeFileToFolder(filename, content) {
 }
 
 async function writeFileByPath(path, content) {
-  if (!dirHandle) return null;
+  if (!bankHandle) return null;
   const parts = String(path || '').split('/').filter(Boolean);
   if (!parts.length) return null;
-  let folder = dirHandle;
+  let folder = bankHandle;
   for (let index = 0; index < parts.length - 1; index++) {
     folder = await folder.getDirectoryHandle(parts[index], { create: true });
   }
@@ -1787,10 +2175,10 @@ async function writeFileByPath(path, content) {
 }
 
 async function removeFileByPath(path) {
-  if (!dirHandle) throw new Error('Pasta não conectada.');
+  if (!bankHandle) throw new Error('Pasta não conectada.');
   const parts = String(path || '').split('/').filter(Boolean);
   if (!parts.length) throw new Error('Caminho inválido.');
-  let folder = dirHandle;
+  let folder = bankHandle;
   for (let index = 0; index < parts.length - 1; index++) {
     folder = await folder.getDirectoryHandle(parts[index]);
   }
@@ -1798,9 +2186,9 @@ async function removeFileByPath(path) {
 }
 
 async function readFileFromFolder(filename) {
-  if (!dirHandle) return null;
+  if (!bankHandle) return null;
   try {
-    const handle = await dirHandle.getFileHandle(filename);
+    const handle = await bankHandle.getFileHandle(filename);
     return await handle.getFile();
   } catch (err) {
     return null;
@@ -1881,42 +2269,50 @@ async function exportBackupFile() {
 async function importDbFromFolder() { return null; }
 
 function openFolderModal() {
-  const handle = dirHandle || pendingDirHandle;
-  const name = handle ? handle.name : '';
-  const needsPermission = !dirHandle && Boolean(pendingDirHandle);
+  const bank = bankHandle || pendingBankHandle;
+  const general = generalHandle || pendingGeneralHandle;
+  const bankNeedsPermission = !bankHandle && Boolean(pendingBankHandle);
+  const generalNeedsPermission = !generalHandle && Boolean(pendingGeneralHandle);
   const mapped = songs.filter((song) => song.folderPath).length;
   const missing = songs.filter((song) => song.missing).length;
   const supported = folderSupported();
 
+  const areaBlock = (area, handle, needsPermission, label, hint) => {
+    const name = handle ? handle.name : '';
+    return `
+      <p class="export-title">${esc(label)}</p>
+      ${name
+        ? `<p class="export-info">Pasta: <strong>${esc(name)}</strong>
+            ${needsPermission ? ' · <strong>acesso precisa ser liberado</strong>' : ''}</p>`
+        : `<p class="export-info">${esc(hint)}</p>`}
+      <div class="modal-actions">
+        <button class="primary grow" data-act="folder-pick-${area}">${name ? 'Trocar pasta' : 'Escolher pasta'}</button>
+        ${name ? `<button data-act="folder-permission-${area}">${needsPermission ? 'Liberar acesso' : 'Reconectar'}</button>` : ''}
+      </div>
+      ${name ? `<div class="modal-actions"><button class="danger" data-act="folder-forget-${area}">Esquecer esta pasta</button></div>` : ''}`;
+  };
+
   $('#modalBody').innerHTML = `
-    <h2 id="modalTitle">Pasta das cifras</h2>
-    ${name
-      ? `<p class="export-info">Pasta: <strong>${esc(name)}</strong>
-          ${needsPermission ? ' · <strong>acesso precisa ser liberado</strong>' : ''}</p>`
-      : ''}
+    <h2 id="modalTitle">Pastas das cifras</h2>
     ${mapped
       ? `<p class="export-info">${mapped} arquivo(s) da pasta na biblioteca${missing ? ' · ' + missing + ' ausente(s)' : ''}.</p>`
       : ''}
     ${supported
-      ? `<p class="export-info">
-          Escolha a pasta do tablet onde já estão as cifras. O app lê PDF, DOCX, DOC e imagens
-          (PNG/JPG) direto da pasta. Ao importar, o arquivo pode ser salvo nela. Ao adicionar ou remover arquivos, toque em <strong>Atualizar lista</strong>.
-        </p>
+      ? `
+        ${areaBlock('banco', bank, bankNeedsPermission, 'Banco de cifras', 'Pasta onde já estão as cifras (PDF/DOCX/imagens). Usada para busca e importação.')}
         <div class="modal-actions">
-          <button class="primary grow" data-act="folder-pick">${name ? 'Trocar pasta' : 'Escolher pasta do tablet'}</button>
-          ${name ? `<button data-act="folder-permission">${needsPermission ? 'Liberar acesso' : 'Reconectar'}</button>` : ''}
+          <button data-act="folder-scan" ${bankHandle ? '' : 'disabled'}>Atualizar lista</button>
         </div>
-        <div class="modal-actions">
-          <button data-act="folder-scan" ${dirHandle ? '' : 'disabled'}>Atualizar lista</button>
-        </div>`
+        ${areaBlock('geral', general, generalNeedsPermission, 'Pasta geral (repertórios)', 'Pasta com subpastas; cada subpasta é um repertório. Pode ser escolhida independentemente do banco.')}
+      `
       : `<p class="export-info export-warn">
           Este navegador não permite escolher uma pasta. Nesse caso, use
           <strong>Importar arquivos / pasta</strong> e selecione tudo o que está dentro dela
           (isso cria uma cópia no aplicativo).
         </p>`}
-    <p class="export-title">Índice de busca nesta pasta</p>
+    <p class="export-title">Índice de busca do banco</p>
     <p class="export-info">
-      O app guarda metadados e o texto das cifras em <strong>${esc(INDEX_FILENAME)}</strong> na raiz da pasta.
+      O app guarda metadados e o texto das cifras em <strong>${esc(INDEX_FILENAME)}</strong> na raiz do banco.
       Esse arquivo é atualizado em segundo plano quando a pasta é aberta.
     </p>
     <p class="export-info" id="storageEstimate">Calculando espaço usado…</p>
@@ -1928,11 +2324,6 @@ function openFolderModal() {
         ? `<button data-act="folder-unhide">Mostrar ${hiddenPaths().length} oculto(s)</button>`
         : ''}
     </div>
-    ${name
-      ? `<div class="modal-actions">
-          <button class="danger" data-act="folder-forget">Esquecer esta pasta</button>
-        </div>`
-      : ''}
     <div class="modal-actions">
       <button data-act="cancel-export">Fechar</button>
     </div>
@@ -1959,9 +2350,8 @@ async function updateStorageEstimate() {
 }
 
 async function loadAll() {
-  const [songMetas, listRecords, textRecords] = await Promise.all([
+  const [songMetas, textRecords] = await Promise.all([
     getAll('songs'),
-    getAll('lists'),
     getAll('texts')
   ]);
 
@@ -1971,13 +2361,6 @@ async function loadAll() {
     buildHay(song);
     return song;
   });
-
-  lists = listRecords
-    .map((list) => ({ ...list, items: Array.isArray(list.items) ? list.items : [] }))
-    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.name.localeCompare(b.name, 'pt'));
-
-  if (openList && !listById(openList)) openList = null;
-  if (editingList && !listById(editingList)) editingList = null;
 }
 
 /* ============================================================
@@ -2044,7 +2427,7 @@ async function importFiles(fileList, options = {}) {
     await requestPersistence();
 
     let canWriteFolder = false;
-    if (copyToFolder && (dirHandle || pendingDirHandle)) {
+    if (copyToFolder && (rootHandle('bank') || pendingBankHandle)) {
       canWriteFolder = await ensureFolderPermission();
       if (!canWriteFolder) {
         toast('Sem permissão de escrita na pasta: as cifras serão guardadas só no app.', 'error');
@@ -2211,10 +2594,12 @@ async function importFiles(fileList, options = {}) {
 /* ============================================================
    Lista e busca
    ============================================================ */
-function filtered() {
+function filtered({ scope = 'bank' } = {}) {
   const terms = norm(q).split(/\s+/).filter(Boolean);
 
   const visible = songs.filter((song) => {
+    const rootKey = song.rootKey || (song.folderPath ? 'bank' : 'local');
+    if (rootKey === 'general') return false; // 'general' nunca entra na busca, qualquer scope
     const source = indexedEntryFor(song);
     if (tag) {
       if (tag === '★') {
@@ -2256,6 +2641,11 @@ function songRow(song, options = {}) {
       <span class="sub">${esc(subtitle(song))}</span>
     </button>
     ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
+    ${options.copy ? `
+      <button class="icon-btn" data-act="update-copy" data-song="${song.id}"
+        aria-label="Atualizar cópia de ${esc(song.name)}" title="Atualizar cópia">↻</button>
+      <button class="icon-btn danger" data-act="remove-copy" data-song="${song.id}"
+        aria-label="Remover cópia de ${esc(song.name)}" title="Remover do repertório">✕</button>` : ''}
     <button class="icon-btn" data-act="edit-song" data-song="${song.id}"
       aria-label="Editar ${esc(song.name)}" title="Editar">${dotsIcon}</button>
   </div>`;
@@ -2283,45 +2673,62 @@ async function renderLibrary() {
   }
   const tags = Array.from(new Set(songs.flatMap((song) => song.tags || [])))
     .sort((a, b) => a.localeCompare(b, 'pt', { sensitivity: 'base' }));
-  const folderName = dirHandle ? dirHandle.name : (pendingDirHandle ? pendingDirHandle.name : '');
+  const area = activeArea === 'general' ? 'general' : 'bank';
+  const activeHandle = rootHandle(area);
+  const pending = area === 'general' ? pendingGeneralHandle : pendingBankHandle;
+  const folderName = activeHandle ? activeHandle.name : (pending ? pending.name : '');
+  const rootLabel = (area === 'general' ? 'Geral' : 'Banco') + (folderName ? ': ' + folderName : '');
   const searching = norm(q).trim().length > 0 || Boolean(tag);
   const visible = filtered();
 
-  if (!dirHandle) {
+  const areaSwitch = `
+    <div class="chips" style="margin-bottom:8px">
+      <button class="chip ${area === 'bank' ? 'on' : ''}" data-act="switch-area" data-area="bank">Banco</button>
+      <button class="chip ${area === 'general' ? 'on' : ''}" data-act="switch-area" data-area="general">Geral</button>
+    </div>`;
+
+  if (!activeHandle) {
+    const pickAct = area === 'general' ? 'open-general-folder' : 'open-folder';
+    const pickLabel = area === 'general' ? 'Pasta geral' : 'Pasta das cifras';
     $('#main').innerHTML = `
+      ${areaSwitch}
       <div class="bar">
-        <button class="primary" data-act="open-folder">
+        <button class="primary" data-act="${pickAct}">
           <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-          Pasta das cifras
+          ${pickLabel}
         </button>
-        <button data-act="import">
+        ${area === 'bank' ? `<button data-act="import">
           <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
           Importar arquivos
-        </button>
+        </button>` : ''}
       </div>
       <p class="hint folder-line">${folderName
-        ? `Pasta: <strong>${esc(folderName)}</strong> · acesso precisa ser liberado`
-        : 'Escolha a pasta do cartão SD para usar as pastas como repertórios. Sem isso, os arquivos importados ficam nesta biblioteca local.'}</p>
-      ${songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
+        ? `${esc(rootLabel)} · acesso precisa ser liberado`
+        : (area === 'general'
+          ? 'Escolha a pasta geral onde os repertórios (subpastas) ficam guardados.'
+          : 'Escolha a pasta do cartão SD para usar as pastas como repertórios. Sem isso, os arquivos importados ficam nesta biblioteca local.')}</p>
+      ${area === 'bank' && songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
         <button class="chip ${tag === tagName ? 'on' : ''}" data-tag="${esc(tagName)}">${esc(tagName)}</button>
       `).join('')}</div>` : ''}
-      ${visible.length
+      ${area === 'bank' && visible.length
         ? visible.map(songRow).join('')
-        : `<div class="empty">${songs.length
+        : (area === 'bank' ? `<div class="empty">${songs.length
           ? 'Nada encontrado com essa busca ou etiqueta.'
-          : '<strong>Sua biblioteca está vazia.</strong><br>Escolha a pasta onde já estão as cifras.<br><br><button class="primary" data-act="open-folder">Escolher a pasta</button>'}</div>`}
+          : '<strong>Sua biblioteca está vazia.</strong><br>Escolha a pasta onde já estão as cifras.<br><br><button class="primary" data-act="open-folder">Escolher a pasta</button>'}</div>` : '<div class="empty">Nenhuma pasta geral escolhida.</div>')}
     `;
     return;
   }
 
-  // Busca global
+  // Busca global (desligada da navegação; mantém comportamento do banco)
   if (searching) {
     $('#main').innerHTML = `
+      ${areaSwitch}
       <div class="bar">
-        <button data-act="open-folder">Trocar pasta</button>
-        <button data-act="import">Importar arquivos</button>
+        ${area === 'bank'
+          ? '<button data-act="open-folder">Trocar pasta</button><button data-act="import">Importar arquivos</button>'
+          : '<button data-act="open-general-folder">Trocar pasta</button>'}
       </div>
-      <p class="hint folder-line">Pasta: <strong>${esc(folderName)}</strong> · busca em toda a pasta</p>
+      <p class="hint folder-line">${esc(rootLabel)} · busca em toda a pasta</p>
       <div class="chips">${['★', ...tags].map((tagName) => `
         <button class="chip ${tag === tagName ? 'on' : ''}" data-tag="${esc(tagName)}">${esc(tagName)}</button>
       `).join('')}</div>
@@ -2332,137 +2739,120 @@ async function renderLibrary() {
     return;
   }
 
-  const entries = await readFolderEntriesForPath(currentFolderPath);
+  const entries = await readAreaEntries(area, currentFolderPath);
   if (renderToken !== renderLibrary._token) return;
   const breadcrumbs = [];
   const parts = currentFolderPath ? currentFolderPath.split('/').filter(Boolean) : [];
   let acc = '';
-  breadcrumbs.push(`<button class="crumb" data-act="enter-folder" data-path="">${esc(folderName || 'Pasta')}</button>`);
+  breadcrumbs.push(`<button class="crumb" data-act="enter-folder" data-path="">${esc(rootLabel || 'Pasta')}</button>`);
   for (const part of parts) {
     acc = acc ? acc + '/' + part : part;
     breadcrumbs.push(`<span class="crumb-sep">/</span><button class="crumb" data-act="enter-folder" data-path="${esc(acc)}">${esc(part)}</button>`);
   }
 
+  const isGeneralRoot = area === 'general' && !currentFolderPath;
   const folderRows = entries.folders.map((folder) => `
     <button class="row folder-row" data-act="enter-folder" data-path="${esc(folder.path)}">
       <span class="folder-icon" aria-hidden="true">
         <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
       </span>
       <span class="main"><span class="name">${esc(folder.name)}</span><span class="sub">Pasta</span></span>
-    </button>
-  `).join('');
+    </button>`).join('');
 
-  const fileRows = entries.files.map((song) => songRow(song, { openAct: 'open-song' })).join('');
+  const repertoireRows = isGeneralRoot
+    ? entries.files.filter((item) => item && item.isRepertoire).map((rep) => `
+    <button class="row folder-row" data-act="open-repertoire" data-path="${esc(rep.path)}">
+      <span class="folder-icon" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+      </span>
+      <span class="main"><span class="name">${esc(rep.name)}</span><span class="sub">Repertório</span></span>
+    </button>`).join('')
+    : '';
+
+  const fileRows = isGeneralRoot
+    ? ''
+    : entries.files.map((song) => songRow(song, { openAct: 'open-song', copy: area === 'general' })).join('');
+
+  let bar = '';
+  if (area === 'general') {
+    if (!currentFolderPath) {
+      bar = `
+      <div class="bar">
+        <div class="list-add" style="flex:1 1 260px">
+          <input id="newRepertoireName" type="text" placeholder="Novo repertório" aria-label="Nome do repertório">
+          <button class="primary" data-act="create-repertoire">Criar</button>
+        </div>
+        <button data-act="open-general-folder">Trocar pasta</button>
+      </div>`;
+    } else {
+      bar = `
+      <div class="bar">
+        <button data-act="add-song">Adicionar cifra</button>
+        <button data-act="export-folder" ${entries.files.length ? '' : 'disabled'}>Exportar</button>
+        <button data-act="up-folder" aria-label="Subir uma pasta">↑ Subir</button>
+        <button data-act="delete-repertoire" class="danger">Excluir repertório</button>
+      </div>`;
+    }
+  } else {
+    bar = `
+      <div class="bar">
+        ${currentFolderPath ? `<button data-act="up-folder" aria-label="Subir uma pasta">↑ Subir</button>` : ''}
+        <button data-act="open-folder">Trocar pasta</button>
+        <button data-act="import">Importar arquivos</button>
+        <button data-act="export-folder" ${entries.files.length ? '' : 'disabled'}>Exportar</button>
+      </div>`;
+  }
 
   $('#main').innerHTML = `
-    <div class="bar">
-      ${currentFolderPath ? `<button data-act="up-folder" aria-label="Subir uma pasta">↑ Subir</button>` : ''}
-      <button data-act="open-folder">Trocar pasta</button>
-      <button data-act="import">Importar arquivos</button>
-      <button data-act="export-folder" ${entries.files.length ? '' : 'disabled'}>Exportar</button>
-    </div>
+    ${areaSwitch}
+    ${bar}
     <p class="hint folder-line breadcrumbs">${breadcrumbs.join('')}</p>
-    ${!currentFolderPath && songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
+    ${area === 'bank' && !currentFolderPath && songs.length ? `<div class="chips">${['★', ...tags].map((tagName) => `
       <button class="chip ${tag === tagName ? 'on' : ''}" data-tag="${esc(tagName)}">${esc(tagName)}</button>
     `).join('')}</div>` : ''}
-    ${folderRows}${fileRows}
-    ${!folderRows && !fileRows ? '<div class="empty">Esta pasta não tem cifras compatíveis. Use subpastas ou importe arquivos.</div>' : ''}
+    ${folderRows}${repertoireRows}${fileRows}
+    ${!folderRows && !repertoireRows && !fileRows ? (isGeneralRoot ? '<div class="empty">Nenhum repertório ainda. Use "Novo repertório" para criar uma pasta.</div>' : '<div class="empty">Esta pasta não tem cifras compatíveis. Use subpastas ou importe arquivos.</div>') : ''}
   `;
 }
 renderLibrary._token = 0;
 
-function addResultsHtml(list) {
-  const terms = norm(addQ[list.id] || '').split(/\s+/).filter(Boolean);
-  const matches = songs
-    .filter((song) => !list.items.includes(song.id) && terms.every((word) => (song._hay || '').includes(word)))
-    .sort((a, b) => a.name.localeCompare(b.name, 'pt', { sensitivity: 'base' }))
-    .slice(0, 30);
-
+function addSongResultsHtml(term = '') {
+  const terms = norm(term).split(/\s+/).filter(Boolean);
+  const matches = filtered({ scope: 'bank' })
+    .filter((song) => {
+      const source = indexedEntryFor(song);
+      const hay = source._hay || buildHay(source);
+      return terms.every((word) => hay.includes(word));
+    })
+    .slice(0, 40);
   if (!matches.length) {
-    return '<div class="hint" style="padding:6px 4px">Nenhuma música encontrada.</div>';
+    return '<div class="hint" style="padding:6px 4px">Nenhuma cifra encontrada.</div>';
   }
-
   return matches.map((song) => `
     <div class="row" data-song="${song.id}">
-      <button class="main" data-act="add-to-list" data-list="${list.id}" data-song="${song.id}">
-        <span class="name">${esc(song.name)}</span>
+      <button class="primary grow" data-act="add-copy" data-song="${song.id}"
+        aria-label="Adicionar ${esc(song.name)}">
+        <span class="name">${esc(song.name || song.file)}</span>
         <span class="sub">${esc(subtitle(song))}</span>
       </button>
-      ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
-      <button class="primary" data-act="add-to-list" data-list="${list.id}" data-song="${song.id}"
-        aria-label="Adicionar ${esc(song.name)}">
-        <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-      </button>
-    </div>
-  `).join('');
+    </div>`).join('');
 }
 
-function listCard(list) {
-  const expanded = openList === list.id;
-  const editing = expanded && editingList === list.id;
-  const rows = list.items.map((songId, index) => {
-    const song = songById(songId);
-    if (!song) return '';
-    const content = `<span class="name">${esc(song.name)}</span>
-        <span class="sub">${esc(song.artist || (song.type ? song.type.toUpperCase() : ''))}</span>`;
-    return `<div class="row ${editing ? 'editing' : ''}" data-list="${list.id}" data-song="${song.id}" data-index="${index}">
-      ${editing ? `<span class="drag-handle" title="Arraste para reordenar" aria-label="Arraste para reordenar ${esc(song.name)}">
-        <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>
-      </span>` : ''}
-      <span class="index">${index + 1}</span>
-      ${editing
-        ? `<div class="main edit-target" aria-label="Arraste para reordenar ${esc(song.name)}">${content}</div>`
-        : `<button class="main" data-act="play-list-song" data-list="${list.id}" data-index="${index}">${content}</button>`}
-      ${song.key ? `<span class="key">${esc(song.key)}</span>` : ''}
-      ${editing ? `<div class="actions">
-        <button class="icon-btn danger" data-act="remove-from-list" data-list="${list.id}" data-index="${index}" aria-label="Remover do repertório" title="Remover do repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-        </button>
-      </div>` : ''}
+function openAddSongModal() {
+  $('#modalBody').innerHTML = `
+    <h2 id="modalTitle">Adicionar cifra</h2>
+    <p class="hint">A cifra é copiada do banco para este repertório. O original não é alterado.</p>
+    <input id="addSongSearch" type="search" placeholder="Buscar no banco…" autocomplete="off"
+      aria-label="Buscar cifras do banco">
+    <div id="addSongResults">${addSongResultsHtml('')}</div>
+    <div class="modal-actions">
+      <button data-act="cancel-export">Fechar</button>
     </div>`;
-  }).join('');
-
-  return `<div class="list-card">
-    <div class="row list-head" data-act="toggle-list" data-list="${list.id}">
-      <button class="main" data-act="toggle-list" data-list="${list.id}" aria-expanded="${expanded}">
-        <span class="name"><span class="list-caret" aria-hidden="true">${expanded ? '▾' : '▸'}</span> ${esc(list.name)}</span>
-        <span class="sub">${list.items.length} música(s)${editing ? ' · editando' : (expanded ? '' : ' · toque para abrir')}</span>
-      </button>
-      <div class="actions" data-act="noop">
-        <button class="primary" data-act="play-list" data-list="${list.id}" aria-label="Tocar repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg><span class="label"> Tocar</span>
-        </button>
-        <button data-act="edit-list" data-list="${list.id}">${editing ? 'Concluir' : 'Editar'}</button>
-        <button data-act="export-list" data-list="${list.id}" ${list.items.length ? '' : 'disabled'}
-          aria-label="Exportar repertório em zip" title="Exportar repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg><span class="label"> Exportar</span>
-        </button>
-        <button class="danger" data-act="delete-list" data-list="${list.id}" aria-label="Excluir repertório" title="Excluir repertório">
-          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-        </button>
-      </div>
-    </div>
-    ${expanded ? (rows
-      ? `<div class="list-songs">${rows}</div>
-        ${editing ? '<p class="hint drag-hint">Arraste pela alça ⠿ para reordenar. Toque em ✕ para remover.</p>' : ''}`
-      : '<div class="empty" style="padding:22px 12px">Repertório vazio. Toque em Editar para adicionar músicas.</div>') : ''}
-    ${editing ? `<div class="add-box">
-      <input type="search" data-addq="${list.id}" placeholder="Digite para buscar e adicionar…"
-        value="${esc(addQ[list.id] || '')}" autocomplete="off" aria-label="Buscar músicas para adicionar">
-      <div class="add-results" data-results="${list.id}">${addResultsHtml(list)}</div>
-    </div>` : ''}
-  </div>`;
+  showModal();
 }
 
-function renderListsView() {
-  $('#main').innerHTML = `
-    <div class="bar">
-      <input type="text" id="newListName" placeholder="Nome do novo repertório" autocomplete="off">
-      <button class="primary" data-act="create-list">Criar</button>
-    </div>
-    ${lists.length ? lists.map(listCard).join('') : '<div class="empty">Nenhum repertório ainda.<br>Crie um para organizar as músicas de cada culto.</div>'}
-  `;
-}
+
+
 
 /* ============================================================
    Ações da lista de cifras e repertórios
@@ -2491,27 +2881,7 @@ function openFromLibrary(song) {
   openViewer();
 }
 
-function playList(list) {
-  queue = list.items.filter((id) => songById(id));
-  if (!queue.length) {
-    toast('Este repertório está vazio.');
-    return;
-  }
-  queueSource = 'list';
-  qi = 0;
-  openViewer();
-}
 
-function playListSong(list, songId) {
-  queue = list.items.filter((id) => songById(id));
-  qi = queue.indexOf(songId);
-  if (qi < 0) {
-    queue = [songId];
-    qi = 0;
-  }
-  queueSource = 'list';
-  openViewer();
-}
 
 function updateStepButtons() {
   const prev = $('#prevSong');
@@ -2531,229 +2901,19 @@ function stepSong(delta) {
   showSong();
 }
 
-async function createList() {
-  const input = $('#newListName');
-  if (!input) return;
-  const name = input.value.trim();
-  if (!name) {
-    input.focus();
-    return;
-  }
 
-  const list = {
-    id: uid(),
-    name,
-    items: [],
-    createdAt: Date.now(),
-    updatedAt: Date.now()
-  };
 
-  try {
-    await putOne('lists', list);
-    lists.push(list);
-    openList = list.id;
-    editingList = list.id;
-    rememberOpenList();
-    addQ[list.id] = '';
-    render();
-    pushNav('list', { view: 'lists', openList: list.id });
-    requestAnimationFrame(() => {
-      const field = document.querySelector('[data-addq="' + list.id + '"]');
-      if (field) field.focus();
-    });
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível criar o repertório.', 'error');
-  }
-}
 
-function rememberOpenList() {
-  try {
-    if (openList) sessionStorage.setItem(OPEN_LIST_KEY, openList);
-    else sessionStorage.removeItem(OPEN_LIST_KEY);
-  } catch (err) { /* ignore */ }
-}
 
-function focusAddField(listId) {
-  requestAnimationFrame(() => {
-    const field = document.querySelector('[data-addq="' + listId + '"]');
-    if (field) field.focus();
-  });
-}
 
-async function toggleList(list) {
-  const opening = openList !== list.id;
-  openList = opening ? list.id : null;
-  if (!opening && editingList === list.id) editingList = null;
-  if (opening && editingList && editingList !== list.id) editingList = null;
-  rememberOpenList();
-  render();
-  if (opening) pushNav('list', { view: 'lists', openList: list.id });
-  else backNav('list');
-  saveSession();
-}
 
-async function toggleEditList(list) {
-  if (editingList === list.id) {
-    editingList = null;
-    render();
-    return;
-  }
-  openList = list.id;
-  editingList = list.id;
-  rememberOpenList();
-  if (!addQ[list.id]) addQ[list.id] = '';
-  render();
-  focusAddField(list.id);
-}
 
-async function addToLibraryList(list, songId) {
-  if (list.items.includes(songId)) return;
-  list.items.push(songId);
-  list.updatedAt = Date.now();
-  try {
-    await putOne('lists', list);
-    addQ[list.id] = '';
-    render();
-    focusAddField(list.id);
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível adicionar a música.', 'error');
-  }
-}
 
-function dragAfterRow(container, y, draggedRow) {
-  const rows = Array.from(container.querySelectorAll('.row[data-index]'))
-    .filter((row) => row !== draggedRow && !row.classList.contains('dragging'));
-  let closest = { offset: -Infinity, row: null };
-  for (const row of rows) {
-    const box = row.getBoundingClientRect();
-    const offset = y - box.top - box.height / 2;
-    if (offset < 0 && offset > closest.offset) {
-      closest = { offset, row };
-    }
-  }
-  return closest.row;
-}
 
-async function reorderList(list, orderedIds) {
-  const visible = new Set(orderedIds);
-  let next = 0;
-  const items = list.items.map((id) => (visible.has(id) ? orderedIds[next++] : id));
-  if (items.every((id, index) => id === list.items[index])) {
-    render();
-    return;
-  }
-  list.items = items;
-  list.updatedAt = Date.now();
-  try {
-    await putOne('lists', list);
-    render();
-    toast('Ordem atualizada.');
-  } catch (err) {
-    console.error(err);
-    render();
-    toast('Não foi possível salvar a nova ordem.', 'error');
-  }
-}
-
-async function removeListItem(list, index) {
-  const [removedId] = list.items.splice(index, 1);
-  list.updatedAt = Date.now();
-  try {
-    await putOne('lists', list);
-    render();
-    if (removedId) {
-      toastWithAction('Música removida do repertório.', 'Desfazer', async () => {
-        const target = listById(list.id);
-        if (!target) return;
-        target.items.splice(Math.min(index, target.items.length), 0, removedId);
-        target.updatedAt = Date.now();
-        await putOne('lists', target);
-        render();
-        toast('Música devolvida ao repertório.');
-      });
-    }
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível remover a música.', 'error');
-  }
-}
-
-async function deleteList(list) {
-  if (!confirm('Excluir o repertório "' + list.name + '"? As cifras continuam na biblioteca.')) return;
-  try {
-    await deleteOne('lists', list.id);
-    lists = lists.filter((item) => item.id !== list.id);
-    if (openList === list.id) {
-      openList = null;
-      rememberOpenList();
-    }
-    if (editingList === list.id) editingList = null;
-    render();
-    if (historyState().openList === list.id) backNav('list');
-    toastWithAction('Repertório excluído.', 'Desfazer', async () => {
-      await putOne('lists', list);
-      if (!listById(list.id)) lists.push(list);
-      render();
-      toast('Repertório restaurado.');
-    });
-  } catch (err) {
-    console.error(err);
-    toast('Não foi possível excluir o repertório.', 'error');
-  }
-}
 
 /* ============================================================
    Exportação de repertório (zip)
    ============================================================ */
-function openExportModal(list) {
-  if (!list.items.length) {
-    toast('Este repertório está vazio.');
-    return;
-  }
-  pendingExport = null;
-
-  const found = list.items.map(songById).filter(Boolean);
-  const exportableSongs = found.filter((song) => song.type === 'pdf' || song.type === 'image');
-  const otherSongs = found.filter((song) => song.type !== 'pdf' && song.type !== 'image');
-  const total = found.reduce((sum, song) => sum + (Number(song.size) || 0), 0);
-  const missing = list.items.length - found.length;
-  const big = total > MAX_ZIP_BYTES;
-
-  $('#modalBody').innerHTML = `
-    <h2 id="modalTitle">Exportar repertório</h2>
-    <div class="file-name">${esc(list.name)}</div>
-    <p class="export-info">
-      ${found.length} música(s) · ${formatBytes(total)} no total.
-    </p>
-    ${big ? `<p class="export-info export-warn">Repertório grande: o tablet pode demorar e precisar de memória. Se falhar, exporte em partes.</p>` : ''}
-    ${missing ? `<p class="export-info export-warn">${missing} música(s) não estão mais na biblioteca e ficarão de fora.</p>` : ''}
-
-    <h3 class="export-title">Zip com os arquivos originais</h3>
-    <p class="export-info">Reúne PDFs, DOCs e imagens como estão, na ordem do repertório. Nada é alterado.</p>
-    <div class="modal-actions">
-      <button class="primary grow" data-act="export-zip-download" data-list="${list.id}">⤓ Baixar .zip</button>
-      <button data-act="export-zip-share" data-list="${list.id}">Compartilhar</button>
-    </div>
-
-    <h3 class="export-title">PDF único (PDFs e imagens)</h3>
-    <p class="export-info">
-      Junta as cifras em PDF e as imagens PNG/JPEG em um só PDF, na ordem do repertório, bom para ler, imprimir ou enviar pelo celular.
-      ${exportableSongs.length ? '' : '<br><strong>Este repertório não tem nenhuma cifra em PDF ou imagem.</strong>'}
-    </p>
-    ${otherSongs.length ? `<p class="export-info export-warn">Ficarão de fora do PDF único (${otherSongs.length}): ${esc(otherSongs.slice(0, 8).map((song) => song.name).join(', '))}${otherSongs.length > 8 ? '…' : ''}. Use o zip para levá-las.</p>` : ''}
-    <div class="modal-actions">
-      <button class="primary grow" data-act="export-pdf-download" data-list="${list.id}" ${exportableSongs.length ? '' : 'disabled'}>⤓ Baixar .pdf</button>
-      <button data-act="export-pdf-share" data-list="${list.id}" ${exportableSongs.length ? '' : 'disabled'}>Compartilhar</button>
-    </div>
-
-    <div class="modal-actions">
-      <button data-act="cancel-export">Cancelar</button>
-    </div>
-  `;
-  showModal();
-}
 
 async function buildListZip(list, onProgress) {
   if (!window.JSZip) throw new Error('JSZip não carregado');
@@ -3144,9 +3304,9 @@ async function buildListPdf(list, onProgress) {
 
 async function songsForFolderExport() {
   const current = String(currentFolderPath || '').replace(/^\/+|\/+$/g, '');
-  const { files } = await readFolderEntriesForPath(current);
+  const { files } = await readAreaEntries(activeArea, current);
   return files.map((song) => {
-    const existing = songs.find((item) => item.folderPath === song.folderPath);
+    const existing = songs.find((item) => item.folderPath === song.folderPath && (item.rootKey || 'bank') === (song.rootKey || activeArea));
     if (existing) {
       if (!existing.name) existing.name = song.name;
       return existing;
@@ -3161,9 +3321,10 @@ async function songsForFolderExport() {
 }
 
 async function openFolderExportModal() {
-  if (!dirHandle) { toast('Escolha a pasta das cifras primeiro.'); return; }
+  const areaHandle = rootHandle(activeArea);
+  if (!areaHandle) { toast(activeArea === 'general' ? 'Escolha a pasta geral primeiro.' : 'Escolha a pasta das cifras primeiro.'); return; }
   const files = await songsForFolderExport();
-  const list = { id: '__folder__', name: currentFolderPath ? currentFolderPath.split('/').pop() : (dirHandle.name || 'Pasta'), items: files.map((s) => s.id) };
+  const list = { id: '__folder__', name: currentFolderPath ? currentFolderPath.split('/').pop() : (areaHandle.name || 'Pasta'), items: files.map((s) => s.id) };
   window.__folderExportList = list;
   const exportableZip = files.filter((song) => !song.missing);
   const exportablePdf = files.filter((song) => song && (song.type === 'pdf' || song.type === 'image'));
@@ -3402,18 +3563,13 @@ async function saveEdit() {
 }
 
 async function deleteSong(song) {
-  const count = lists.filter((list) => list.items.includes(song.id)).length;
   const mapped = Boolean(song.folderPath) || song.source === 'folder';
-  const warning = (mapped
+  const warning = mapped
     ? 'Ocultar "' + song.name + '" da biblioteca?\n\nO arquivo original continua na pasta do tablet.'
-    : 'Excluir "' + song.name + '" do aparelho?') +
-    (count ? '\n\nEla também será removida de ' + count + ' repertório(s).' : '');
+    : 'Excluir "' + song.name + '" do aparelho?';
   if (!confirm(warning)) return;
 
   const snapshot = JSON.parse(JSON.stringify(song));
-  const affectedLists = lists
-    .filter((list) => list.items.includes(song.id))
-    .map((list) => ({ ...list, items: list.items.slice() }));
   let keptBlob = null;
   if (!mapped) {
     try { keptBlob = await loadFile(song); } catch (err) { /* ignore */ }
@@ -3424,12 +3580,8 @@ async function deleteSong(song) {
     if (mapped && song.folderPath) {
       hideFolderPath(song.folderPath);
     }
-    const updatedLists = await deleteSongRecord(song.id);
+    await deleteSongRecord(song.id);
     songs = songs.filter((item) => item.id !== song.id);
-    for (const updated of updatedLists) {
-      const index = lists.findIndex((list) => list.id === updated.id);
-      if (index >= 0) lists[index] = updated;
-    }
     closeModal();
     render();
     toastWithAction(
@@ -3441,17 +3593,6 @@ async function deleteSong(song) {
         }
         await saveSongRecord(snapshot, keptBlob, snapshot.text || '');
         if (!songById(snapshot.id)) songs.push(snapshot);
-        for (const oldList of affectedLists) {
-          const target = listById(oldList.id);
-          if (target) {
-            target.items = oldList.items;
-            target.updatedAt = Date.now();
-            await putOne('lists', target);
-          } else {
-            lists.push(oldList);
-            await putOne('lists', oldList);
-          }
-        }
         render();
         toast('Cifra restaurada.');
       }
@@ -3467,7 +3608,7 @@ async function deleteFolderFile(song) {
     toast('Este arquivo não está na pasta mapeada.', 'error');
     return;
   }
-  if (!dirHandle) {
+  if (!bankHandle) {
     const restored = await restoreDirHandle();
     if (!restored) {
       toast('Conecte a pasta das cifras para apagar o arquivo.', 'error');
@@ -3490,12 +3631,8 @@ async function deleteFolderFile(song) {
     }
 
     setHiddenPaths(hiddenPaths().filter((path) => path !== song.folderPath));
-    const updatedLists = await deleteSongRecord(song.id);
+    await deleteSongRecord(song.id);
     songs = songs.filter((item) => item.id !== song.id);
-    for (const updated of updatedLists) {
-      const index = lists.findIndex((list) => list.id === updated.id);
-      if (index >= 0) lists[index] = updated;
-    }
     closeModal();
     render();
     toast('Arquivo apagado da pasta.');
@@ -3571,7 +3708,7 @@ function invalidatePreloadedSong(songId, blob) {
 
 async function preloadSong(song, token) {
   if (!song || song.missing) return;
-  if (song.folderPath && !dirHandle) return;
+  if (song.folderPath && !songRootHandle(song)) return;
   if (preloadedFiles.has(song.id) &&
     (song.type !== 'pdf' || preloadedPdfDocs.has(song.id) || !window.pdfjsLib)) return;
 
@@ -3780,7 +3917,7 @@ async function showSong() {
   if (token !== renderGeneration) return;
 
   if (!blob) {
-    const needsReconnect = !dirHandle;
+    const needsReconnect = !bankHandle;
     if (song.folderPath && needsReconnect) {
       body.innerHTML = '<div class="viewer-msg">A pasta das cifras não está conectada.<br>' +
         'Toque em “Pasta das cifras” e depois em “Reconectar” para liberar o acesso.</div>';
@@ -4135,7 +4272,7 @@ function updatePageJumpButton(song) {
 function openLocateModal() {
   const song = currentSong();
   if (!song) return;
-  const folderName = dirHandle ? dirHandle.name : (pendingDirHandle ? pendingDirHandle.name : '');
+  const folderName = bankHandle ? bankHandle.name : (pendingBankHandle ? pendingBankHandle.name : '');
   const relative = song.folderPath || '';
   const isFolder = Boolean(relative);
 
@@ -4235,10 +4372,14 @@ function bindEvents() {
     searchTimer = setTimeout(render, 120);
   });
 
+  $('#modal').addEventListener('input', (event) => {
+    if (event.target.id !== 'addSongSearch') return;
+    const box = $('#addSongResults');
+    if (box) box.innerHTML = addSongResultsHtml(event.target.value);
+  });
+
   const tabLibrary = $('#tabLibrary');
   if (tabLibrary) tabLibrary.addEventListener('click', () => { setView('lib'); });
-  const tabLists = $('#tabLists');
-  if (tabLists) tabLists.addEventListener('click', () => { setView('lists'); });
 
   main.addEventListener('change', (event) => {
     if (event.target.id === 'sortMode') {
@@ -4288,13 +4429,8 @@ function bindEvents() {
     if (!element) return;
 
     const action = element.dataset.act;
-    const listEl = element.closest('[data-list]');
-    const listId = element.dataset.list || (listEl ? listEl.dataset.list : null);
-    const list = listId ? listById(listId) : null;
     const songId = element.dataset.song || (element.closest('[data-song]') ? element.closest('[data-song]').dataset.song : null);
     const song = songId ? songById(songId) : null;
-    const indexEl = element.closest('[data-index]');
-    const index = indexEl ? Number(indexEl.dataset.index) : -1;
 
     try {
       switch (action) {
@@ -4305,13 +4441,102 @@ function bindEvents() {
           const ok = await pickLibraryFolder();
           if (ok) {
             closeModal();
+            activeArea = 'bank';
             currentFolderPath = '';
             await loadSearchIndex();
             await renderLibrary();
             refreshSearchIndexInBackground().catch((err) => console.warn('Reindexação falhou', err));
             saveSession();
-          } else if (!dirHandle) {
+          } else if (!bankHandle) {
             openFolderModal();
+          }
+          break;
+        }
+        case 'open-general-folder': {
+          const ok = await pickRootFolder('general');
+          if (ok) {
+            activeArea = 'general';
+            currentFolderPath = '';
+            render();
+            saveSession();
+          } else {
+            toast('Não foi possível abrir a pasta geral.', 'error');
+          }
+          break;
+        }
+        case 'switch-area': {
+          const area = element.dataset.area === 'general' ? 'general' : 'bank';
+          await setActiveArea(area);
+          break;
+        }
+        case 'open-repertoire': {
+          const path = element.dataset.path || '';
+          await openAreaFolder('general', path);
+          break;
+        }
+        case 'create-repertoire': {
+          const input = document.getElementById('newRepertoireName');
+          const name = input ? input.value : '';
+          try {
+            await createRepertoire(name);
+            toast('Repertório criado.');
+          } catch (err) {
+            if (err && err.code === 'ALREADY_EXISTS') toast('Já existe um repertório com esse nome.', 'error');
+            else if (err && err.code === 'INVALID_NAME') toast('Nome inválido para repertório.', 'error');
+            else toast('Não foi possível criar o repertório.', 'error');
+          }
+          break;
+        }
+        case 'delete-repertoire': {
+          const path = String(currentFolderPath || '').replace(/^\/+|\/+$/g, '');
+          if (!path) break;
+          // count known copy records in this repertoire
+          const count = songs.filter((s) => (s.rootKey || 'bank') === 'general' && typeof s.folderPath === 'string' && s.folderPath.startsWith(path + '/')).length;
+          const msg = `Excluir o repertório "${path}"? ${count} arquivo(s) registrado(s) serão removidos. Os originais do banco não serão apagados.`;
+          if (!confirm(msg)) break;
+          try {
+            const res = await deleteRepertoire(path);
+            toast(`Repertório excluído (${res.removed} arquivo(s)).`);
+          } catch (err) {
+            if (err && err.code === 'UNKNOWN_FILES') {
+              const files = Array.isArray(err.files) ? err.files.slice(0, 5).join(', ') : '';
+              toast(`Exclusão bloqueada: há arquivos não registrados na pasta${files ? ': ' + files : ''}.`, 'error');
+            } else {
+              toast('Não foi possível excluir o repertório.', 'error');
+            }
+          }
+          break;
+        }
+        case 'add-song':
+          openAddSongModal();
+          break;
+        case 'remove-copy': {
+          if (!song) break;
+          const copyId = song.id;
+          try {
+            const res = await removeSongFromRepertoire(copyId);
+            toastWithAction('Cópia removida; o original continua no banco.', 'Desfazer', async () => {
+              const undo = await removeSongFromRepertoire(copyId, { undo: true });
+              if (!undo.undoAvailable) toast('Não foi possível desfazer: a cópia foi editada fora do app.', 'error');
+            });
+          } catch (err) {
+            toast('Não foi possível remover a cópia.', 'error');
+          }
+          break;
+        }
+        case 'update-copy': {
+          if (!song) break;
+          const ok = await askConfirm({
+            title: 'Atualizar cópia?',
+            message: 'A cópia será substituída pela versão atual do banco. Suas anotações nessa cópia serão perdidas; os metadados da cifra permanecem.',
+            ok: 'Atualizar cópia'
+          });
+          if (!ok) break;
+          try {
+            await updateRepertoireCopy(song.id);
+            toast('Cópia atualizada com a versão do banco.');
+          } catch (err) {
+            toast('Não foi possível atualizar a cópia.', 'error');
           }
           break;
         }
@@ -4323,9 +4548,13 @@ function bindEvents() {
           break;
         case 'open-song': {
           if (!song) break;
-          const files = (folderEntriesCache.path === currentFolderPath ? folderEntriesCache.files : []).filter(Boolean);
-          if (files.length && files.some((item) => item.id === song.id)) openFromFolder(song, files);
-          else openFromLibrary(song);
+          const files = (folderEntriesCache.path === currentFolderPath && folderEntriesCache.area === activeArea ? folderEntriesCache.files : []).filter(Boolean);
+          if (files.length && files.some((item) => item.id === song.id)) {
+            if (activeArea === 'general') openFromRepertoire(song, files);
+            else openFromFolder(song, files);
+          } else {
+            openFromLibrary(song);
+          }
           break;
         }
         case 'open-search':
@@ -4356,33 +4585,6 @@ function bindEvents() {
         case 'export-folder-pdf-share':
           await exportCurrentFolder('pdf', 'share');
           break;
-        case 'create-list':
-          await createList();
-          break;
-        case 'toggle-list':
-          if (list) await toggleList(list);
-          break;
-        case 'edit-list':
-          if (list) await toggleEditList(list);
-          break;
-        case 'play-list':
-          if (list) playList(list);
-          break;
-        case 'play-list-song':
-          if (list && song) playListSong(list, song.id);
-          break;
-        case 'delete-list':
-          if (list) await deleteList(list);
-          break;
-        case 'export-list':
-          if (list) openExportModal(list);
-          break;
-        case 'add-to-list':
-          if (list && song) await addToLibraryList(list, song.id);
-          break;
-        case 'remove-from-list':
-          if (list && index >= 0) await removeListItem(list, index);
-          break;
         default:
           break;
       }
@@ -4391,82 +4593,6 @@ function bindEvents() {
       const msg = String(err && (err.message || err));
       try { window.__lastErr = { action, message: msg, stack: String(err && err.stack || '') }; } catch(e) {}
       toast(msg && msg !== '[object Object]' ? msg : 'Algo deu errado. Tente novamente.', 'error');
-    }
-  });
-
-  main.addEventListener('input', (event) => {
-    const input = event.target.closest('[data-addq]');
-    if (!input) return;
-    const listId = input.dataset.addq;
-    addQ[listId] = input.value;
-    const list = listById(listId);
-    const box = main.querySelector('[data-results="' + listId + '"]');
-    if (list && box) box.innerHTML = addResultsHtml(list);
-  });
-
-  /* Arrastar e soltar para reordenar (funciona com toque e mouse).
-     Só começa pela alça, para não bloquear a rolagem da lista. */
-  main.addEventListener('pointerdown', (event) => {
-    if (dragState) return;
-    const handle = event.target.closest('.drag-handle');
-    if (!handle) return;
-    const row = handle.closest('.row[data-index]');
-    if (!row) return;
-    const container = row.parentElement;
-    const listEl = row.closest('[data-list]');
-    const list = listEl ? listById(listEl.dataset.list) : null;
-    if (!container || !list || editingList !== list.id) return;
-
-    event.preventDefault();
-    dragState = {
-      row,
-      list,
-      container,
-      pointerId: event.pointerId,
-      startY: event.clientY,
-      moved: false
-    };
-    row.classList.add('dragging');
-    document.body.classList.add('dragging-row');
-    try {
-      handle.setPointerCapture(event.pointerId);
-    } catch (err) { /* ignore */ }
-  });
-
-  window.addEventListener('pointermove', (event) => {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    event.preventDefault();
-    if (Math.abs(event.clientY - dragState.startY) > 3) dragState.moved = true;
-
-    const edge = 64;
-    if (event.clientY < edge) window.scrollBy(0, -14);
-    else if (event.clientY > window.innerHeight - edge) window.scrollBy(0, 14);
-
-    const after = dragAfterRow(dragState.container, event.clientY, dragState.row);
-    if (after !== dragState.row.nextElementSibling) {
-      dragState.container.insertBefore(dragState.row, after);
-    }
-  });
-
-  const finishDrag = async (event) => {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    const state = dragState;
-    dragState = null;
-    state.row.classList.remove('dragging');
-    document.body.classList.remove('dragging-row');
-    if (!state.moved) return;
-
-    const orderedIds = Array.from(state.container.querySelectorAll('.row[data-index]'))
-      .map((row) => row.dataset.song);
-    await reorderList(state.list, orderedIds);
-  };
-  window.addEventListener('pointerup', finishDrag);
-  window.addEventListener('pointercancel', finishDrag);
-
-  main.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target.id === 'newListName') {
-      event.preventDefault();
-      createList();
     }
   });
 
@@ -4487,12 +4613,6 @@ function bindEvents() {
       } else if (action === 'delete-file') {
         const song = songById(editingSongId);
         if (song) await deleteFolderFile(song);
-      } else if (action === 'export-zip-download' || action === 'export-zip-share') {
-        const list = listById(button.dataset.list);
-        if (list) await exportListZip(list, action === 'export-zip-download' ? 'download' : 'share');
-      } else if (action === 'export-pdf-download' || action === 'export-pdf-share') {
-        const list = listById(button.dataset.list);
-        if (list) await exportListPdf(list, action === 'export-pdf-download' ? 'download' : 'share');
       } else if (action === 'export-folder-zip-download' || action === 'export-folder-zip-share') {
         await exportCurrentFolder('zip', action === 'export-folder-zip-download' ? 'download' : 'share');
       } else if (action === 'export-folder-pdf-download' || action === 'export-folder-pdf-share') {
@@ -4513,17 +4633,47 @@ function bindEvents() {
         closeModal();
       } else if (action === 'cancel-export') {
         closeModal();
-      } else if (action === 'folder-pick') {
-        const ok = await pickLibraryFolder();
-        if (ok) {
+      } else if (action === 'add-copy') {
+        try {
+          await addSongToRepertoire(button.dataset.song, currentFolderPath);
           closeModal();
-          await scanLibraryFolder();
+          toast('Cifra copiada para o repertório. O original continua no banco.');
+        } catch (err) {
+          const code = err && err.code;
+          toast(code === 'SOURCE_MISSING' ? 'A cifra de origem não está disponível no banco.' : 'Não foi possível copiar a cifra.', 'error');
         }
-      } else if (action === 'folder-permission') {
-        const ok = await ensureFolderPermission();
+      } else if (action === 'folder-pick-banco') {
+        const ok = await pickRootFolder('bank');
         if (ok) {
-          closeModal();
-          await scanLibraryFolder();
+          await clearFolderIndex();
+          toast('Pasta do banco escolhida. Lendo as cifras…');
+          openFolderModal();
+          await importFromFolder();
+          await refreshSearchIndexInBackground({ force: true });
+        }
+      } else if (action === 'folder-pick-geral') {
+        const ok = await pickRootFolder('general');
+        if (ok) {
+          toast('Pasta geral escolhida.');
+          openFolderModal();
+          render();
+        }
+      } else if (action === 'folder-permission-banco') {
+        const ok = await ensureRootPermission('bank');
+        if (ok) {
+          toast('Acesso à pasta do banco liberado.');
+          openFolderModal();
+          await importFromFolder();
+          await refreshSearchIndexInBackground();
+        } else {
+          toast('Não foi possível liberar o acesso à pasta.', 'error');
+        }
+      } else if (action === 'folder-permission-geral') {
+        const ok = await ensureRootPermission('general');
+        if (ok) {
+          toast('Acesso à pasta geral liberado.');
+          openFolderModal();
+          render();
         } else {
           toast('Não foi possível liberar o acesso à pasta.', 'error');
         }
@@ -4534,14 +4684,32 @@ function bindEvents() {
         closeModal();
         await refreshSearchIndexInBackground();
         toast('Índice atualizado.');
-      } else if (action === 'folder-forget') {
-        if (confirm('Esquecer a pasta "' +
-          ((dirHandle || pendingDirHandle) ? (dirHandle || pendingDirHandle).name : '') +
-          '"?\n\nAs cifras continuam na pasta e na biblioteca, mas só abrirão depois de escolher a pasta de novo.')) {
-          await forgetLibraryFolder();
-          closeModal();
+      } else if (action === 'folder-forget-banco') {
+        const ok = await askConfirm({
+          title: 'Esquecer a pasta do banco?',
+          message: 'O app deixa de lembrar a pasta do banco. As cifras que vieram dela somem da lista, mas os arquivos continuam no tablet. Nada é apagado.',
+          ok: 'Esquecer pasta',
+          danger: true
+        });
+        if (ok) {
+          const count = await forgetFolderSongs();
+          await forgetRootFolder('bank');
+          openFolderModal();
           render();
-          toast('Pasta esquecida. Escolha de novo quando quiser.');
+          toast(count ? count + ' cifra(s) da pasta removida(s) da lista.' : 'Pasta esquecida.');
+        }
+      } else if (action === 'folder-forget-geral') {
+        const ok = await askConfirm({
+          title: 'Esquecer a pasta geral?',
+          message: 'O app deixa de lembrar a pasta geral. Os arquivos continuam no dispositivo. Nada é apagado.',
+          ok: 'Esquecer pasta',
+          danger: true
+        });
+        if (ok) {
+          await forgetRootFolder('general');
+          openFolderModal();
+          render();
+          toast('Pasta geral esquecida.');
         }
       } else if (action === 'folder-import') {
         const input = $('#folderInput') || $('#fileInput');
@@ -4738,7 +4906,6 @@ function bindEvents() {
     updateWakeLock();
     if (viewerOpen) {
       refreshZoom();
-      if (queueSource === 'list') startPreloadQueue();
     }
   });
 
@@ -4795,12 +4962,6 @@ function registerServiceWorker() {
 async function init() {
   bindEvents();
 
-  try {
-    openList = sessionStorage.getItem(OPEN_LIST_KEY) || null;
-  } catch (err) {
-    openList = null;
-  }
-
   const opened = await openDB();
   if (!opened) {
     storageWarningShown = true;
@@ -4828,21 +4989,15 @@ async function init() {
   // Revincula a pasta escolhida e relê os arquivos que estiverem nela.
   try {
     await restoreDirHandle();
-    if (dirHandle) {
+    if (bankHandle) {
       await loadSearchIndex();
       render();
       refreshSearchIndexInBackground().catch((err) => console.warn('Reindexação falhou', err));
-    } else if (pendingDirHandle) {
+    } else if (pendingBankHandle) {
       toast('Toque em Pasta das cifras para liberar o acesso.');
     }
   } catch (err) {
     console.warn('Pasta das cifras não revinculada.', err);
-  }
-
-  // Restaura a pasta atual da sessão.
-  const savedFolder = session && (session.folderPath || session.currentFolderPath);
-  if (savedFolder && typeof savedFolder === 'string') {
-    currentFolderPath = savedFolder;
   }
 
   // Reabre a cifra e a posição em que o usuário estava antes de minimizar.
@@ -4852,8 +5007,6 @@ async function init() {
     } catch (err) {
       console.warn('Não foi possível retomar a cifra anterior.', err);
     }
-  } else if (savedFolder) {
-    render();
   }
 
   if (location.protocol === 'file:') {

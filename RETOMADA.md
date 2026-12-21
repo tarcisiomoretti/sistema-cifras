@@ -1,7 +1,7 @@
 # Retomada — Sistema de Cifras
 
 > Documento rápido para retomar o trabalho depois de desligar a máquina.
-> Estado em 26/10/2026.
+> Estado em 20/12/2026.
 
 ## Onde está o projeto
 
@@ -11,9 +11,9 @@
 
 ## O que mudou nesta etapa
 
-- **Pasta = repertório.** A pasta do cartão SD é a fonte da verdade: entrar numa pasta mostra os arquivos diretos daquela pasta em ordem natural de nome. Subpastas viram sub-repertórios.
-- **Busca completa com índice.** O app carrega `.cifras-indice.json` da raiz da pasta para buscar por nome, artista, tom, etiquetas e texto. O índice é atualizado em segundo plano quando a pasta é aberta.
-- **Sem editor de anotações no app.** Anotar é feito no Samsung Notes, no arquivo original da pasta.
+- **Banco e Geral são pastas separadas.** O Banco é o acervo (busca, importação); a Geral guarda os repertórios como subpastas reais. Um repertório contém **cópias** das cifras do Banco, com `rootKey: 'general'`, `originId` e `source: 'repertoire'`. O original nunca é movido nem apagado.
+- **Busca só no Banco.** `.cifras-indice.json` fica na raiz do Banco e cobre só os originais; as cópias não são indexadas, então a busca não duplica a mesma cifra. O índice é atualizado em segundo plano quando o Banco é aberto.
+- **Repertórios são pastas de verdade.** Criar/excluir atua na Geral. Excluir apaga só as cópias registradas; se houver arquivo desconhecido (inclusive oculto) na subpasta, a exclusão aborta. **Adicionar cifra** copia com sufixo ` (2)`, ` (3)`… nas colisões; **Remover cópia** apaga só a cópia (Desfazer quando seguro); **Atualizar cópia** traz o conteúdo atual do original.
 - **Exportar pasta.** A pasta atual pode ser exportada em ZIP (arquivos originais) ou PDF único.
 - **Dropbox desativado e removido.** O SDK, o `config.js` e todo o código de nuvem
   saíram do app. Não há mais login, sincronização, `_cifras-meta.json` nem cache
@@ -24,12 +24,10 @@
 - **A pasta vira a biblioteca.** O app varre a pasta e as subpastas e lista
   automaticamente **PDF, DOC, DOCX, PNG, JPG e WEBP**. As cifras existentes não são
   copiadas nem apagadas do tablet. Ao adicionar/remover arquivos, use **Atualizar lista**.
-- **Banco de dados na pasta.** O app grava `cifras-backup.json` na pasta escolhida,
-  atualizado automaticamente após alterações. O arquivo inclui metadados, repertórios,
-  textos, cifras ocultas e arquivos importados manualmente. Dá para salvar na hora ou
-  restaurar pela tela da pasta; as cifras em si continuam intactas. Numa instalação nova,
-  ao escolher uma pasta que já tenha o backup, o app restaura o banco automaticamente
-  antes de gravar por cima.
+- **Índice na pasta do Banco.** O app grava `.cifras-indice.json` na raiz do Banco com
+  metadados e texto extraído, atualizado em segundo plano. Backups `.json` antigos não
+  são gravados nem restaurados automaticamente; a store `lists` do IndexedDB foi mantida
+  só para não descartar dados da versão anterior, mas o app novo não a utiliza.
 - **Importação grava na pasta.** Quando a pasta está conectada, um arquivo importado é
   salvo nela (além de aparecer na biblioteca). Sem pasta, fica no armazenamento interno.
 - **Anotação em PDF.** O visualizador ganhou **Anotar**: desenhar com dedo/caneta
@@ -40,19 +38,19 @@
 - **Localizar arquivo.** Em **Mais opções → Localizar arquivo**, o app mostra o caminho relativo dentro da
   pasta e permite copiá-lo. O navegador não abre o Samsung Notes direto no arquivo;
   o fluxo confiável é Meus Arquivos → arquivo → **Abrir com** → Samsung Notes.
-- **Repertórios recolhíveis e arrastáveis.** Clicar no cabeçalho expande e mostra todas
-  as músicas. Em **Editar**, arraste pela alça ⠿ para reordenar (sem
-  setinhas ou alça).
-- **Índice da pasta em cache.** A releitura automática ao abrir o app usa um índice
-  salvo na última vez em que **Atualizar lista** foi tocado. Assim o boot não varre a
-  pasta inteira de novo. Se você adicionar/mover arquivos, use **Atualizar lista**
-  para atualizar o índice. Ao reconectar a pasta depois de reiniciar, o app não
-  re-sincroniza a lista sozinho; as cifras são abertas pelo caminho salvo.
+- **Fila do repertório.** Abrir uma cópia na Geral monta a fila com as cópias da pasta atual,
+  em ordem natural de nome, com `queueSource: 'repertoire'`. A leitura e o pré-carregamento
+  usam a raiz da cifra (`general` para cópias, `bank` para originais); blobs internos seguem
+  na store `files`. A exportação da pasta atual usa originais no Banco e cópias na Geral.
+- **Reconexão das duas pastas.** Handles de `bank` e `general` ficam no IndexedDB; chaves
+  antigas `library`/`dir` servem apenas para migração. Ao reconectar, o app não varre a
+  pasta inteira sozinho: as cifras são abertas pelo caminho salvo. Use **Atualizar lista**
+  no Banco para reler os originais.
 - **Excluir com opção.** Para cifra da pasta, **Ocultar da biblioteca** mantém o arquivo;
   **Apagar da pasta** remove o arquivo definitivamente, com confirmação.
-- **Caminhos após reinstalar.** Se o backup guardou `Antiga/Cifra.pdf` e o arquivo agora
+- **Caminhos após reinstalar.** Se o registro guardou `Antiga/Cifra.pdf` e o arquivo agora
   está em outro caminho, a leitura seguinte relocaliza pelo nome/tamanho e mantém o
-  mesmo ID, repertórios, etiquetas e favoritos, sem marcar como ausente.
+  mesmo ID, etiquetas e favoritos, sem marcar como ausente.
 - **Abrir em outro app.** Em **Mais opções → Abrir em outro app**, o app compartilha o arquivo com o
   aparelho; se o Samsung Notes não aparecer no menu, **Localizar arquivo** mostra o caminho
   para abrir pelo Meus Arquivos. **Baixar cópia** salva uma cópia em Downloads.
@@ -63,7 +61,7 @@
   etiquetas, favoritas e repertórios.
 - Importação manual continua disponível (PDF, DOC, DOCX, PNG, JPG). Com pasta conectada
   ela grava o original na pasta; sem pasta, mantém a cópia no armazenamento interno.
-- O `sw.js` foi para **`cifras-v21`**.
+- O `sw.js` foi para **`cifras-v24`**.
 - **Troca de cifra no visualizador.** Os botões ◀ ▶, as setas do teclado e o deslize
   horizontal funcionam. Ao abrir uma cifra de um repertório, o app pré-carrega em
   segundo plano as demais cifras **daquele repertório**, começando pelas mais
@@ -79,16 +77,17 @@
   primeira cifra; as demais são reduzidas/proporcionais para caber sem corte. Assim
   o leitor não fica alternando o tamanho de uma cifra para outra. PDFs e imagens
   entram nesta ordem; WebP é convertido para PNG; DOC/DOCX ficam de fora com aviso.
-- A pasta pede permissão de **leitura e escrita** porque grava o backup do banco,
-  recebe arquivos importados e salva anotações feitas nos PDFs. Fora essas ações
-  explícitas, o app não altera nem apaga as cifras.
+- As pastas pedem permissão de **leitura e escrita** porque o Banco recebe arquivos
+  importados, o índice e anotações, e a Geral recebe criação/cópia/exclusão de
+  repertórios. Fora essas ações explícitas, o app não altera nem apaga as cifras.
 
-## Navegação, sessão e memória (v21)
+## Navegação, sessão e memória (v24)
 
 - O botão voltar do Android usa o histórico: fecha anotação, menu, modal e visualizador;
-  em Repertórios volta à Biblioteca; na raiz pede um segundo toque para sair.
-- A sessão (aba, busca, ordenação, zoom, repertório e cifra com rolagem) é salva em
-  `localStorage` e restaurada ao reabrir, por até 12 horas.
+  na raiz pede um segundo toque para sair.
+- A sessão (busca, ordenação, zoom, **área ativa**, pasta/repertório e cifra com rolagem)
+  é salva em `localStorage` e reaplicada antes da primeira renderização, por até 12 horas.
+  Sessões antigas sem `activeArea` voltam ao Banco.
 - O pré-carregamento ficou limitado às duas cifras vizinhas; ao ocultar o app, PDFs
   pré-carregados e blobs são liberados. A tela fica acesa no visualizador quando o
   navegador permite (Wake Lock).
@@ -98,27 +97,28 @@
 ## Como testar no tablet
 
 1. Atualizar o app (fechar/abrir ou puxar para atualizar).
-2. Tocar em **Pasta das cifras** → **Escolher pasta do tablet**.
-3. Escolher a pasta onde já estão as cifras.
-4. Confirmar que PDFs, DOCs, DOCXs e PNGs aparecem na lista.
+2. Tocar em **Pastas das cifras** → **Escolher pasta** em **Banco de cifras** e, depois, em **Pasta geral (repertórios)**.
+3. Escolher a pasta do acervo no Banco e uma pasta separada para os repertórios na Geral.
+4. Confirmar que PDFs, DOCs, DOCXs e PNGs aparecem na lista do Banco.
 5. Abrir um PDF, um DOCX e uma imagem.
-6. Fechar e abrir o app; se o navegador pedir, tocar em **Pasta das cifras → Reconectar**.
-   Abrir uma cifra antes de reconectar e confirmar que o app pede o acesso em vez de
+6. Fechar e abrir o app; se o navegador pedir, tocar em **Pastas das cifras → Liberar acesso/Reconectar**
+   em cada área. Abrir uma cifra antes de reconectar e confirmar que o app pede o acesso em vez de
    dizer que o arquivo sumiu.
-7. Colocar um arquivo novo na pasta e tocar em **Pasta das cifras → Atualizar lista**.
-8. Conferir se `cifras-backup.json` apareceu na pasta (o app pode pedir permissão
-   de escrita). Alterar algo e verificar que o arquivo é atualizado.
+7. Colocar um arquivo novo no Banco e tocar em **Pastas das cifras → Atualizar lista**.
+8. Conferir se `.cifras-indice.json` apareceu na raiz do Banco. Conferir que a Geral não ganhou
+   índice nem arquivos de cifra fora das subpastas de repertório.
 9. Importar um PDF pelo botão **Importar** e conferir se o arquivo apareceu na pasta.
 10. Abrir um PDF, tocar em **Anotar**, fazer um traço e salvar; fechar e abrir de novo
     para confirmar que a anotação ficou no arquivo. Testar a borracha pelo botão
     **⌫ Borracha** e pelo botão do S Pen. Testar **Remover anotações**.
 11. Em **Editar** uma cifra da pasta, testar **Ocultar da biblioteca** e **Apagar da pasta**.
-12. Em uma instalação limpa, escolher uma pasta que já tenha `cifras-backup.json` e
-    confirmar que o banco é restaurado antes de ser regravado. Movimentar um arquivo
-    de subpasta e tocar em **Atualizar lista** para confirmar que o caminho é corrigido
-    sem perder o repertório.
-13. Em **Repertórios**, tocar no cabeçalho para expandir; tocar em **Editar** e
-    arrastar pela alça ⠿ para conferir a nova ordem.
+12. Na Geral, criar um repertório, usar **Adicionar cifra** para copiar duas cifras do Banco,
+    abrir a primeira e conferir que a fila tem as duas cópias em ordem de nome e que a leitura
+    vem da cópia (edite a cópia no Meus Arquivos e reabra). Conferir que a busca global mostra
+    só a cifra do Banco, não a cópia.
+13. Remover uma cópia e conferir que o original continua no Banco; excluir o repertório e
+    conferir que só as cópias registradas saíram. Colocar um arquivo desconhecido na subpasta
+    e confirmar que a exclusão é abortada. Fechar e reabrir o app: a área e a pasta voltam.
 14. Abrir **Mais opções → Localizar arquivo** e testar **Copiar caminho**; abrir o arquivo pelo Meus Arquivos
     com o Samsung Notes.
 15. Em um repertório, abrir uma cifra e dar zoom com dois dedos (pinsa). Confirmar que
@@ -152,7 +152,7 @@
 ## Fluxo de publicação (lembrete)
 
 1. Alterar os arquivos.
-2. **Subir `CACHE_VERSION` em `sw.js`** a cada publicação (está em `cifras-v21`).
+2. **Subir `CACHE_VERSION` em `sw.js`** a cada publicação (agora em `cifras-v24`).
 3. `git commit` + `git push origin main`.
 4. O GitHub Pages publica sozinho em ~1 minuto.
 
